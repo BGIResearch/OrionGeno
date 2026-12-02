@@ -5,6 +5,9 @@ import math
 import numpy as np
 
 from .sequence_planning import adapted_core_chunk_size
+from .bounded_storage import (SequenceData, SequenceText, Windows, allocate_array)
+import shutil
+import tempfile
 
 class GenomeSequences:
     def __init__(
@@ -52,7 +55,10 @@ class GenomeSequences:
         for name, seqrec in self.genome.items():
             if len(seqrec.seq) < self.min_seq_len:
                 continue
-            self.sequences.append(str(seqrec.seq) if not self.upper_only else str(seqrec.seq).upper())
+            if isinstance(getattr(seqrec.seq, "_data", None), SequenceData):
+                self.sequences.append(SequenceText(seqrec.seq.upper() if self.upper_only else seqrec.seq))
+            else:
+                self.sequences.append(str(seqrec.seq) if not self.upper_only else str(seqrec.seq).upper())
             self.sequence_names.append(name)
 
     def read_fasta(self):
@@ -90,9 +96,18 @@ class GenomeSequences:
             seq = self.sequence_names
 
         self.one_hot_encoded = {}
+        sequences = {}
+        for name, sequence in zip(self.sequence_names, self.sequences):
+            sequences.setdefault(name, sequence)
 
         for s in seq:
-            sequence = self.sequences[self.sequence_names.index(s)]
+            try:
+                sequence = sequences[s]
+            except KeyError:
+                raise ValueError(f'{s!r} is not in list') from None
+            if isinstance(sequence, SequenceText):
+                self.one_hot_encoded[s] = sequence
+                continue
             if self.upper_only:
                 table = np.zeros((256, 5), dtype=np.uint8)
             else:
@@ -114,8 +129,11 @@ class GenomeSequences:
                 table[ord('G'), :] = [0, 0, 1, 0, 0]
                 table[ord('T'), :] = [0, 0, 0, 1, 0]
             # A byte lookup table is faster than per-character loops.
-            int_seq = np.frombuffer(sequence.encode("ascii"), dtype=np.uint8)
-            self.one_hot_encoded[s] = table[int_seq]
+            encoded = allocate_array((len(sequence), table.shape[1]), np.uint8)
+            for start in range(0, len(sequence), 4 * 1024**2):
+                block = np.frombuffer(sequence[start:start + 4 * 1024**2].encode("ascii"), dtype=np.uint8)
+                encoded[start:start + len(block)] = table[block]
+            self.one_hot_encoded[s] = encoded
 
     def reverse_complement(self, sequence):
         """Get the reverse complement of a DNA sequence.
@@ -183,6 +201,13 @@ class GenomeSequences:
                 overlap=self.overlap,
             )
 
+        if all(isinstance(sequence, SequenceText) for sequence in sequences_i):
+            windows = Windows(sequences_i, sequence_names, chunksize, flank_size, self.upper_only, strand, pad)
+            scratch_bytes = 20 * len(windows) * windows.shape[1] + 16 * sum(map(len, sequences_i)) + 1024**3
+            if scratch_bytes > shutil.disk_usage(tempfile.gettempdir()).free:
+                raise OSError("Insufficient large-genome scratch space; choose a larger TMPDIR")
+            return windows, windows.coords if coords else None, chunksize + 2 * flank_size
+
         core_chunksize = chunksize
         model_chunksize = core_chunksize + 2 * flank_size
 
@@ -206,7 +231,7 @@ class GenomeSequences:
                 parts.append(unknown_padding(right_pad, channels, sequence.dtype))
             if not parts:
                 return unknown_padding(end - start, channels, sequence.dtype)
-            chunk = np.concatenate(parts, axis=0)
+            chunk = parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
             expected_len = end - start
             if chunk.shape[0] != expected_len:
                 raise ValueError(
@@ -214,7 +239,14 @@ class GenomeSequences:
                 )
             return chunk
 
-        chunks_one_hot = []
+        chunk_count = sum(max(1, int(math.ceil(len(sequence) / core_chunksize))) if pad
+                          else len(sequence) // core_chunksize for sequence in sequences_i)
+        if chunk_count == 0:
+            raise ValueError('need at least one array to stack')
+        shape = (chunk_count, model_chunksize, sequences_i[0].shape[1])
+        dtype = sequences_i[0].dtype
+        chunks_one_hot = allocate_array(shape, dtype)
+        position = 0
         if coords:
             chunk_coords = []
         for seq_name, sequence in zip(sequence_names, sequences_i):
@@ -229,22 +261,20 @@ class GenomeSequences:
                 valid_core_end = min(core_end, len(sequence))
                 window_start = core_start - flank_size
                 window_end = core_end + flank_size
-                chunks_one_hot.append(slice_with_padding(sequence, window_start, window_end))
+                chunk = slice_with_padding(sequence, window_start, window_end)
+                if strand == '-':
+                    channels = [3, 2, 1, 0, 4] if self.upper_only else [3, 2, 1, 0, 4, 8, 7, 6, 5]
+                    chunks_one_hot[chunk_count - 1 - position] = chunk[::-1][:, channels]
+                else:
+                    chunks_one_hot[position] = chunk
+                position += 1
                 if coords:
                     chunk_coords.append(
                         [seq_name, strand, core_start + 1, valid_core_end]
                     )
 
-        chunks_one_hot = np.stack(chunks_one_hot, axis=0)
-        if strand == "-":
-            if not self.upper_only:
-                # Reverse-complement 9-channel input with softmask tracks.
-                chunks_one_hot = chunks_one_hot[::-1, ::-1, [3, 2, 1, 0, 4, 8, 7, 6, 5]]
-            else:
-                # Reverse-complement 5-channel nucleotide input.
-                chunks_one_hot = chunks_one_hot[::-1, ::-1, [3, 2, 1, 0, 4]]
-
-            if chunk_coords:
-                chunk_coords.reverse()
+        assert position == chunk_count
+        if strand == '-' and chunk_coords:
+            chunk_coords.reverse()
 
         return chunks_one_hot, chunk_coords, model_chunksize

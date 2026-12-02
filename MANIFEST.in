@@ -1,2 +1,3 @@
 recursive-include tests *.py *.json
 recursive-include docs *.md *.csv *.svg
+include main.py VERSION requirements.*.txt

@@ -15,12 +15,16 @@ import traceback
 
 import numpy as np
 
-from .inference_runtime import predict_with_memory_backoff
+from .inference_runtime import configure_inference_environment, predict_with_memory_backoff
+from .window_pipeline import enabled as pipeline_enabled
+from .data_processing.bounded_storage import allocate_array
+from .repeat_modes import get_repeat_class_names, selected_repeat_head, validate_repeat_output_options
 
 
 def worker_environment(worker_count, environ=None, cpu_count=None):
     """Divide default active CPU and repair-memory budgets across GPU workers."""
     env = dict(os.environ if environ is None else environ)
+    configure_inference_environment(env)
     # Window workers opt into deterministic convolutions; legacy CLI paths
     # keep their existing policy unless the user sets this environment flag.
     env.setdefault("ORIONGENO_DETERMINISTIC_CUDNN", "1")
@@ -50,6 +54,7 @@ def window_slices(count, workers, task_size=32):
 
 def _window_worker(connection, device, config, environment, log_path):
     os.environ.update(environment)
+    configure_inference_environment()
     os.environ["CUDA_VISIBLE_DEVICES"] = str(device)
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     try:
@@ -71,11 +76,23 @@ def _window_worker(connection, device, config, environment, log_path):
         predictor = PredictionAnnotator(
             model_path=config["checkpoint"], seq_len=config["seq_len"], batch_size=batch,
             hmm=config["use_hmm"], upper_only=config["upper_only"],
-            species_name=config.get("species_name", ""),
             parallel_factor=config["parallel_factor"], hmm_decode_batch=decode_batch,
+            repeat_head=config.get("repeat_head", "repeat"),
+            repeat_decoder=config.get("repeat_decoder", "viterbi"),
+            repeat_switch_penalty=config.get("repeat_switch_penalty", 2.0),
+            output_heads=config.get("output_heads"),
+            genetic_code=config.get("genetic_code", 1),
+            gene_tracks=config.get('gene_tracks'),
         )
         predictor.load_model(summary=False)
-        connection.send({"ready": True, "batch_size": batch})
+        ready = {"ready": True, "batch_size": batch}
+        if pipeline_enabled(config):
+            ready["pipeline"] = True
+        connection.send(ready)
+        if pipeline_enabled(config):
+            from .window_pipeline import run_worker
+            run_worker(connection, predictor, config)
+            return
         while True:
             message = connection.recv()
             if message is None:
@@ -85,6 +102,7 @@ def _window_worker(connection, device, config, environment, log_path):
                     with torch.inference_mode():
                         path, audit = predictor.repair_utr_region(
                             message["sequence"], message["original"], message["protected"], message["offset"],
+                            gene_track=message.get("gene_track", "anno1"),
                         )
                     connection.send({"id": message["id"], "path": path, "audit": audit})
                 except (ValueError, MemoryError) as error:
@@ -128,9 +146,11 @@ class WindowPool:
         if task_size < 1:
             raise ValueError("window-task-size must be positive")
         self.workers = []
+        self.config = dict(config)
         self.task_size = task_size
         self.counter = 0
         self.closed = False
+        self.pipeline_workers = True
         environment = worker_environment(len(devices))
         context = mp.get_context("spawn")
         try:
@@ -157,6 +177,7 @@ class WindowPool:
                     if not message.get("ready"):
                         raise RuntimeError("GPU worker did not send its initialization result")
                     ready[worker["device"]] = message["batch_size"]
+                    self.pipeline_workers = self.pipeline_workers and message.get("pipeline", False)
                     worker["ready"] = True
                     pending.remove(worker)
             self.batch_size = min(ready.values())
@@ -185,6 +206,10 @@ class WindowPool:
 
     def predict(self, chunks, save=False, batch_size=None, output_gene=True,
                 output_repeat=False, encoding_layer_oracle=None):
+        if (self.pipeline_workers and pipeline_enabled(self.config) and output_gene and not output_repeat
+                and encoding_layer_oracle is None):
+            from .window_pipeline import predict
+            return predict(self, chunks, save, batch_size, output_gene, output_repeat, encoding_layer_oracle)
         if self.closed:
             raise RuntimeError("Window pool is closed")
         if encoding_layer_oracle is not None:
@@ -221,13 +246,22 @@ class WindowPool:
                     if message.get("id") != task_id:
                         raise RuntimeError("Mismatched window task completion")
                     expected_heads = ({"gene"} if output_gene else set()) | ({"repeat"} if output_repeat else set())
+                    from .coding_prob_export import export_enabled
+                    if output_gene and export_enabled():
+                        expected_heads.add('coding')
+                    if output_gene and self.config.get("dual_gene_decoder"):
+                        for index in range(1, len(self.config.get('selected_gene_tracks', ['anno1', 'anno2']))):
+                            expected_heads.add(f'gene{index + 1}')
+                            if export_enabled():
+                                expected_heads.add(f'coding{index + 1}')
                     if set(message["outputs"]) != expected_heads:
                         raise RuntimeError("Window worker returned unexpected output heads")
                     for key, value in message["outputs"].items():
-                        if value.shape != (end - start, chunks.shape[1]):
+                        tail = (13,) if key == 'repeat' and self.config.get('repeat_head') == 'hite_repeat' else ()
+                        if value.shape != (end - start, chunks.shape[1]) + tail:
                             raise RuntimeError("Window worker returned an invalid output shape")
                         if key not in outputs:
-                            outputs[key] = np.empty(chunks.shape[:2], dtype=value.dtype)
+                            outputs[key] = allocate_array(chunks.shape[:2] + tail, dtype=value.dtype)
                         outputs[key][start:end] = value
                     logging.info("GPU %s completed windows %d:%d in %.3fs", worker["device"],
                                  start, end, message["seconds"])
@@ -242,7 +276,7 @@ class WindowPool:
     def predict_gene(self, chunks, **kwargs):
         return self.predict(chunks, output_gene=True, output_repeat=False, **kwargs)["gene"]
 
-    def repair_utr_region(self, sequence, original, protected, offset):
+    def repair_utr_region(self, sequence, original, protected, offset, gene_track="anno1"):
         """Run an occasional joint repair on a resident model after a window wave."""
         if self.closed or any(w.get("busy") for w in self.workers):
             raise RuntimeError("UTR repair requires an idle window pool")
@@ -252,7 +286,7 @@ class WindowPool:
         worker["busy"] = True
         try:
             worker["connection"].send(dict(operation="utr_repair", id=task_id,
-                sequence=sequence, original=original, protected=protected, offset=offset))
+                sequence=sequence, original=original, protected=protected, offset=offset, gene_track=gene_track))
             self._ready([worker])
             message = self._receive(worker)
             if message.get("id") != task_id:
@@ -292,6 +326,12 @@ class WindowPool:
 
 
 def run_window_prediction(args, devices):
+    from .coding_prob_export import capture_for_filter
+    with capture_for_filter(args):
+        return _run_window_prediction(args, devices)
+
+
+def _run_window_prediction(args, devices):
     from .multi_predict import build_prediction_args, cleanup_work_dir, prepare_work_dir
     from .prediction_runner import (
         build_predict_parser, run_prediction, _load_runtime_env_config, _resolve_parallel_factor,
@@ -300,21 +340,35 @@ def run_window_prediction(args, devices):
 
     _load_runtime_env_config()
     single = build_predict_parser().parse_args(build_prediction_args(args))
+    validate_repeat_output_options(single)
+    repeat_head = selected_repeat_head(single)
+    if getattr(single, "output_hite_repeat", False):
+        # Fail before launching resident GPU workers for an unsupported head.
+        get_repeat_class_names(single.checkpoint, repeat_head)
+    config = vars(single).copy()
+    from .checkpoint import checkpoint_gene_tracks
+    from .gene_tracks import select_prediction_gene_tracks
+    config['selected_gene_tracks'] = select_prediction_gene_tracks(
+        getattr(single, 'gene_tracks', None), checkpoint_gene_tracks(single.checkpoint))
+    config['gene_tracks'] = config['selected_gene_tracks']
+    config["dual_gene_decoder"] = bool(single.output_gene and len(config['selected_gene_tracks']) > 1)
     torch = sys.modules.get("torch")
     cuda_initialized = torch is not None and torch.cuda.is_initialized()
-    if len(devices) == 1 and not cuda_initialized:
+    if len(devices) == 1 and not cuda_initialized and not pipeline_enabled(config):
         # Select the physical GPU before the first CUDA call. A fresh CLI can
         # use the regular bounded forward/HMM pipeline with no worker or IPC.
         os.environ.update(worker_environment(1))
         os.environ["CUDA_VISIBLE_DEVICES"] = str(devices[0])
         logging.info("Single GPU %s: running inference directly without worker IPC.", devices[0])
         return run_prediction(single)
-    if len(devices) == 1:
+    if len(devices) == 1 and cuda_initialized:
         # Embedded callers may already own a CUDA context. Changing their
         # visibility mask would not remap that context; isolate the worker.
         logging.info("CUDA is already initialized; using an isolated GPU worker.")
-    config = vars(single).copy()
     config.update(use_hmm=runner.USE_HMM and single.output_gene, upper_only=runner.UPPER_ONLY,
+                  repeat_head=repeat_head,
+                  output_heads=(["gene"] if single.output_gene else []) +
+                               ([repeat_head] if single.output_repeat or single.output_hite_repeat else []),
                   parallel_factor=_resolve_parallel_factor(single, single.seq_len + 2 * single.flank_size,
                                                            single.seq_len))
     work_dir = prepare_work_dir(args.work_dir or args.output + ".windows", args.output, args.keep_work_dir)

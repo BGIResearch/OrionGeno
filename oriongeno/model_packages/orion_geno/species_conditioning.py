@@ -27,8 +27,10 @@ def prepare_frozen_species_embedding(
 class SpeciesConditionProjector(nn.Module):
     """Project a frozen species embedding into one injection point's channels.
 
-    The species embedding stays frozen (detached upstream). The projected
-    condition is LayerNorm-stabilized and scaled by a learnable gain.
+    The species embedding stays frozen (detached upstream); this module learns
+    *how* to use it. The projected condition is LayerNorm-stabilized and scaled by
+    a learnable per-run gain initialized to a visible magnitude, so the signal
+    starts meaningful and the model can tune it up or down.
 
     Output is channel-first ``[B, C, 1]`` to broadcast over the sequence length,
     matching the legacy additive injection.

@@ -5,11 +5,11 @@
 </p>
 
 <p align="center">
-  <img alt="OrionGeno V1.0.2" src="https://img.shields.io/badge/Version-1.0.2-0a7f5a?style=flat-square">
+  <img alt="OrionGeno V1.1.2" src="https://img.shields.io/badge/Version-1.1.2-0a7f5a?style=flat-square">
   <a href="https://db.cngb.org/genomics/orion_geno"><img alt="Online API" src="https://img.shields.io/badge/Online%20API-CNGBdb-0ea5e9?style=flat-square&logo=fastapi&logoColor=white"></a>
   <a href="https://huggingface.co/BGI-Research/OrionGeno"><img alt="Hugging Face model weights" src="https://img.shields.io/badge/Model%20Weights-Hugging%20Face-ffcc4d?style=flat-square&logo=huggingface&logoColor=black"></a>
   <a href="https://modelscope.cn/models/BGI-Research/OrionGeno/files"><img alt="ModelScope model weights" src="https://img.shields.io/badge/ModelScope-Weights-6246ea?style=flat-square"></a>
-  <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white">
+  <img alt="Python 3.10" src="https://img.shields.io/badge/Python-3.10-3776AB?style=flat-square&logo=python&logoColor=white">
   <img alt="Outputs" src="https://img.shields.io/badge/Outputs-GFF3%20%7C%20GTF%20%7C%20Repeats-0a7f5a?style=flat-square">
   <img alt="License" src="https://img.shields.io/badge/License-Non--Commercial-b45309?style=flat-square">
 </p>
@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <sub>Mean precision and sensitivity across 20 species at gene, CDS chain, and transcript levels. <a href="docs/figures/benchmark-overview.svg">SVG</a></sub>
+  <sub>V1.0.2 benchmark. Mean precision and sensitivity across 20 species at gene, CDS chain, and transcript levels. <a href="docs/figures/benchmark-overview.svg">SVG</a></sub>
 </p>
 
 ## What OrionGeno Does
@@ -32,8 +32,8 @@ An online OrionGeno API is available at [https://db.cngb.org/genomics/orion_geno
 
 ## Benchmark
 
-[Benchmark results](docs/benchmark.md): 20 species, with gene, CDS chain, and
-transcript accuracy, runtime, and checkpoint details.
+The [V1.0.2 benchmark](docs/benchmark.md) reports gene, CDS chain, and
+transcript accuracy, runtime, and checkpoints for 20 species.
 
 **Benchmark hardware:** 32 CPU threads + 2 × NVIDIA RTX 4090 D GPUs.
 
@@ -78,248 +78,130 @@ transcript accuracy, runtime, and checkpoint details.
 
 #### Environment
 
-- Linux
-- Python `>=3.10,<3.11`
-- NVIDIA GPU, compute capability `>=7.0` (Volta or newer: e.g. V100, RTX
-  20/30/40-series, A100, A40, H100). The validated `torch==2.7.0+cu126`
-  wheel is compiled for `sm_50` through `sm_90`, but the `mamba-ssm`/
-  `causal-conv1d` native kernels are only tested on Turing and newer in
-  practice; older GPUs (Pascal/Maxwell) are not verified to work even
-  though the PyTorch wheel itself supports them.
-- NVIDIA driver `>=525.60.13` (Linux), for CUDA 12.x minor-version
-  compatibility. PyTorch's `+cu126` wheel bundles its own CUDA 12.6 runtime,
-  so no separate CUDA toolkit install is required on the host.
+- Linux x86-64 or AArch64 (ARM64)
+- Python 3.10
+- An NVIDIA GPU and a compatible host driver for new predictions. The 1.1.2
+  Conda package was tested on an RTX 4090 D and an A100 with PyTorch 2.7.1
+  and CUDA 12.9.
 
 #### Create and Install
 
-Clone the repository first:
+Once OrionGeno 1.1.2 is available on Bioconda, create the environment with:
 
 ```bash
-git clone https://github.com/BGIResearch/OrionGeno.git
-cd OrionGeno
-```
-
-Then follow the validated installation path in
-[docs/oriongeno-installation-success-notes.md](docs/oriongeno-installation-success-notes.md).
-That guide keeps package caches, temporary files, native extension builds, and
-downloaded wheels inside the repository directory, and documents the tested
-Python 3.10, PyTorch 2.7.0, CUDA 12.x, `mamba-ssm`, and `causal-conv1d`
-installation path.
-
-Install the Python package after its inference dependencies:
-
-```bash
-python -m pip install .
+conda create -n OrionGeno --override-channels --strict-channel-priority \
+  -c conda-forge -c bioconda oriongeno=1.1.2
+conda activate OrionGeno
 oriongeno --version
 ```
 
-The version command prints `1.0.2`.
+The version command should print `1.1.2`. With the Bioconda channels
+already configured, use `conda install OrionGeno` in an active environment.
+The [installation guide](docs/oriongeno-installation-success-notes.md)
+covers channel setup and GPU checks. You can also [install V1.1.2 from source](docs/oriongeno-installation-success-notes.md#install-v112-from-source).
 
 #### Docker
 
-A `Dockerfile` is provided as a ready-to-run alternative to the manual
-install above, using the same validated PyTorch, `mamba-ssm`/`causal-conv1d`,
-and `numba` versions. Model weights are **not** baked into the image;
-download them from Hugging Face or ModelScope (see Download Model Weights
-below) and mount the checkpoint directory at run time. This requires a host
-meeting the Environment requirements above, plus the
-[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
-installed and configured for Docker. Confirm GPU access works before
-proceeding:
+After the 1.1.2 image is published, use the same tag on Linux x86-64 and
+ARM64. Docker selects the image for the machine:
 
 ```bash
-docker run --rm --gpus all nvidia/cuda:12.6.3-base-ubuntu22.04 nvidia-smi
+docker pull ghcr.io/bgiresearch/oriongeno:1.1.2
+docker run --rm --gpus all ghcr.io/bgiresearch/oriongeno:1.1.2 --version
 ```
 
-If that fails, install/configure the NVIDIA Container Toolkit first; it is
-not bundled with Docker itself.
-
-[.github/workflows/docker-publish.yml](.github/workflows/docker-publish.yml)
-builds and publishes an image to GHCR on every tagged release
-(`ghcr.io/bgiresearch/oriongeno`). Until the first tagged release runs,
-build locally instead:
-
-```bash
-docker build -t oriongeno .
-```
-
-If the default PyPI/Debian mirrors are slow for you, pass a regional mirror
-at build time:
-
-```bash
-docker build \
-  --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple/ \
-  --build-arg APT_MIRROR=mirrors.tuna.tsinghua.edu.cn \
-  -t oriongeno .
-```
-
-Verify the image loads and the CLI runs before pointing it at real data:
-
-```bash
-docker run --rm --gpus all oriongeno --help
-```
-
-Run gene prediction on one GPU:
-
-```bash
-docker run --rm --gpus all \
-  -v /path/to/oriongeno-weights/checkpoints/oriongeno_mammals:/weights:ro \
-  -v /path/to/genome.fna:/data/genome.fna:ro \
-  -v /path/to/output:/data/out \
-  oriongeno \
-  --genome /data/genome.fna \
-  --output /data/out/oriongeno.gtf \
-  --checkpoint /weights
-```
-
-Run gene prediction on multiple GPUs:
-
-```bash
-docker run --rm --gpus all \
-  -v /path/to/oriongeno-weights/checkpoints/oriongeno_mammals:/weights:ro \
-  -v /path/to/genome.fna:/data/genome.fna:ro \
-  -v /path/to/output:/data/out \
-  oriongeno \
-  multi \
-  --genome /data/genome.fna \
-  --output /data/out/oriongeno.gtf \
-  --checkpoint /weights \
-  --devices 0,1,2,3
-```
+Download the weights separately. The [Docker instructions](docs/oriongeno-installation-success-notes.md#docker)
+show how to mount a checkpoint and FASTA, run a GPU prediction, and save the
+GFF3 files on the host.
 
 ## Download Model Weights
 
-Download the inference checkpoints from either Hugging Face or ModelScope via the links below:
-
-| Model       | Hugging Face                                                            | ModelScope                                                                          |
-|:-----------:|:----------------------------------------------------------------------- |:----------------------------------------------------------------------------------- |
-| `OrionGeno` | [BGI-Research/OrionGeno](https://huggingface.co/BGI-Research/OrionGeno) | [BGI-Research/OrionGeno](https://modelscope.cn/models/BGI-Research/OrionGeno/files) |
-
-For example, with Hugging Face:
+The [1.1.2 checkpoints on Hugging Face](https://huggingface.co/BGI-Research/OrionGeno/tree/main/checkpoints/1.1.2)
+are organized into `Vertebrate`, `Invertebrate`, and `Microbes` directories.
+Download the directory for your lineage, including its `filter/` files.
+For example, to download only the vertebrate checkpoint:
 
 ```bash
-git lfs install
-git clone https://huggingface.co/BGI-Research/OrionGeno /path/to/oriongeno-weights
+hf download BGI-Research/OrionGeno --include 'checkpoints/1.1.2/Vertebrate/*' \
+  --local-dir ./model-weights
 ```
 
-Or with ModelScope:
-
-```bash
-modelscope download --model BGI-Research/OrionGeno --local_dir /path/to/oriongeno-weights
-```
-
-To improve gene structure prediction accuracy across diverse species, OrionGeno provides lineage-specific checkpoint directories for groups such as mammals, birds, fish, other vertebrates, arthropods, other invertebrates, plants, and fungi. Download the checkpoint directory that matches your target lineage and pass that exact directory with `--checkpoint`.
-
-For example:
-
-```text
-/path/to/oriongeno-weights/checkpoints/oriongeno_mammals/
-```
-
-Pass the directory containing `config.json` and the model weight files.
+Use `./model-weights/checkpoints/1.1.2/Vertebrate` as the checkpoint path
+for the examples below. Earlier checkpoints are also listed in the
+[Hugging Face](https://huggingface.co/BGI-Research/OrionGeno) and
+[ModelScope](https://modelscope.cn/models/BGI-Research/OrionGeno/files) catalogs.
 
 ## Quick Start
 
 ### Inputs
 
-Three filesystem paths are required:
-
-- checkpoint directory downloaded from Hugging Face or ModelScope
-- genome FASTA input
-- output GFF3 or GTF path
-
-Specifying `--species-name` is optional. It is used only for species conditioning inside the selected checkpoint; it does not select or validate a checkpoint directory.
+For a new prediction, supply the lineage checkpoint, a genome FASTA, and
+an output GFF3 or GTF path.
 
 ### Execution
 
 Run gene prediction on one GPU:
 
 ```bash
-python main.py \
+oriongeno predict \
   --genome /path/to/genome.fna \
-  --output /path/to/output/oriongeno.gtf \
-  --checkpoint /path/to/oriongeno-weights/checkpoints/oriongeno_mammals \
-  --length 640000 \
-  --flank 40000 \
-  --batch-size auto \
-  --hmm-decode-batch auto \
-  --output-gene True \
-  --output-repeat False \
-  --species-name Homo_sapiens
+  --checkpoint ./model-weights/checkpoints/1.1.2/Vertebrate \
+  --output genes.gff3 \
+  --gene-tracks anno1,anno2 --gene-filter-mode learned
 ```
 
-Run gene prediction on multiple GPUs:
+Alternatively, run the prediction on two GPUs on one host:
 
 ```bash
-python main.py multi \
+oriongeno multi \
   --genome /path/to/genome.fna \
-  --output /path/to/output/oriongeno.gtf \
-  --checkpoint /path/to/oriongeno-weights/checkpoints/oriongeno_mammals \
-  --devices 0,1 \
-  --length 640000 \
-  --flank 40000 \
-  --batch-size auto \
-  --hmm-decode-batch auto \
-  --output-gene True \
-  --output-repeat False \
-  --species-name Homo_sapiens
+  --checkpoint ./model-weights/checkpoints/1.1.2/Vertebrate \
+  --output genes.gff3 --devices 0,1 \
+  --gene-tracks anno1,anno2 --gene-filter-mode learned
 ```
 
-Run without species conditioning:
-
-```bash
-python main.py \
-  --genome /path/to/genome.fna \
-  --output /path/to/output/oriongeno.gtf \
-  --checkpoint /path/to/oriongeno-weights/checkpoints/oriongeno_mammals \
-  --length 640000 \
-  --flank 40000 \
-  --batch-size auto \
-  --hmm-decode-batch auto \
-  --output-gene True \
-  --output-repeat False
-```
-
-In V1.0.2, `--batch-size auto` and `--hmm-decode-batch auto` size the neural
-model and HMM batches independently. The values below can also be used as
-manual starting points:
-
-| GPU      | Manual batch size      |
-|:-------- |:---------------------- |
-| RTX 4090 | `4`                    |
-| A40      | `8`                    |
-| A100     | `16`                   |
-
-If CUDA memory is insufficient, lower `--batch-size`.
+Use a fresh output path for a new assembly. Window and batch settings come
+from the checkpoint. To size batches for the available GPU memory, add
+`--batch-size auto --hmm-decode-batch auto`.
 
 ### Outputs
 
-OrionGeno generates annotations for genes and optional repeats. At least one of `--output-gene` or `--output-repeat` must be set to `True`.
+With the checkpoint directory above, each track has its own complete and
+filtered GFF3:
 
-Gene annotations are written directly to the file path specified by `--output` when `--output-gene True`:
+| Track | All candidates | Passing the checkpoint cutoff |
+| --- | --- | --- |
+| `anno1` | `genes.gff3` | `genes.filtered.gff3` |
+| `anno2` | `genes.anno2.gff3` | `genes.anno2.filtered.gff3` |
 
-```text
-/path/to/output/oriongeno.gtf
+`--gene-filter-mode none` writes all candidates and scores each coding transcript. Gene annotation
+rows use `OrionGeno` in column 2 of the GFF3. Each coding transcript carries
+its own `learned_score` and `learned_threshold` in column 9.
+
+To try a different cutoff, give OrionGeno the same complete output path:
+
+```bash
+oriongeno predict --output genes.gff3 --gene-filter-mode learned --gene-filter-threshold 0.05
 ```
 
-Gene annotations contain genes, transcripts, exons, CDS, and UTRs.
+This updates the filtered copies from the saved scores and keeps the full
+annotations. Re-filtering works without the genome, checkpoint, or GPU.
+Keep the `.filter_scores.tsv` and `.filter.json` files beside each annotation.
 
-Repeat annotations are generated beside the gene annotation when `--output-repeat True`. If `--output` is `/path/to/output/oriongeno.gtf`, the repeat output is:
-
-```text
-/path/to/output/oriongeno.repeat.gtf
-```
-
-Use `.gff` or `.gff3` for GFF3 output, or `.gtf` for GTF. Both formats support
-an additional `.gz` extension. The installed `oriongeno` command and
-`python -m oriongeno` accept the same prediction arguments as `python main.py`.
+Use `.gff` or `.gff3` for GFF3 and `.gtf` for GTF. Both support `.gz`.
+With `--output-repeat True` and a compatible checkpoint, binary repeat
+annotations are written beside the gene output, e.g. `genes.repeat.gff3`.
 
 ## Arguments
 
+The table lists CLI defaults. A checkpoint can supply its own settings, and
+explicit arguments override them. All three 1.1.2 checkpoints select
+`anno1,anno2` and `learned` by default.
+
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `--genome` | required, or `ORIONGENO_GENOME` | Input genome FASTA. |
-| `--checkpoint` | required, or `ORIONGENO_CHECKPOINT` | Directory containing the model configuration and weights. |
+| `--genome` | `ORIONGENO_GENOME` or empty | Input genome FASTA for a new prediction. |
+| `--checkpoint` | `ORIONGENO_CHECKPOINT` or empty | Hugging Face lineage checkpoint directory for a new prediction. |
 | `--output` | required, or `ORIONGENO_OUT` | `.gff`/`.gff3` for GFF3, `.gtf` for GTF; optional `.gz`. |
 | `--length` | `640000` | Output window length in bases. |
 | `--flank` | `40000` | Context added on each side of an output window. |
@@ -327,10 +209,12 @@ an additional `.gz` extension. The installed `oriongeno` command and
 | `--hmm-decode-batch` | `auto` | HMM batch size; `0` reuses the neural-model batch size. |
 | `--hmm-parallel-factor` | `0` | HMM chunk parallelism; `0` selects it automatically. |
 | `--window-sizing` | `legacy` | `legacy`, `compact-short`, or `compact`. |
-| `--gene-filter-mode` | `none` | `strict` applies coding-structure filtering to the requested output. |
+| `--gene-tracks` | first two saved tracks | Ordered tracks, e.g. `anno1,anno2`, or `all` (up to five). |
+| `--gene-filter-mode` | `none` unless set by the checkpoint | Both modes score coding transcripts. `learned` also writes a filtered copy. |
+| `--gene-filter-threshold` | checkpoint cutoff | In `learned` mode, keep scored transcripts with a score at or above this value (0–1). |
 | `--output-gene` | `True` | Write gene annotations. |
 | `--output-repeat` | `False` | Write repeat annotations beside the gene output. |
-| `--species-name` | empty | Optional species conditioning inside the selected checkpoint. |
+| `--output-hite-repeat` | `False` | Write HiTE repeats with a compatible checkpoint. Select at most one repeat output. |
 | `--profile-hmm` | `False` | Report prediction and HMM timing. |
 
 Multi-GPU mode also accepts:
@@ -360,14 +244,14 @@ prediction group at one time. To lower CPU memory usage, reduce the sequence
 group target:
 
 ```bash
-ORIONGENO_SEQUENCE_GROUP_SIZE=4000000 python main.py ...
+ORIONGENO_SEQUENCE_GROUP_SIZE=4000000 oriongeno predict ...
 ```
 
 If a fragmented assembly still creates very large packed records, reduce the
 packed pseudo-contig target size as well:
 
 ```bash
-ORIONGENO_PACK_TARGET_SIZE=10000000 python main.py ...
+ORIONGENO_PACK_TARGET_SIZE=10000000 oriongeno predict ...
 ```
 
 Smaller values reduce memory peaks but may increase the number of groups and
@@ -378,7 +262,7 @@ slightly reduce throughput.
 For GPU memory pressure, reduce `--batch-size`:
 
 ```bash
-python main.py ... --batch-size 2
+oriongeno predict ... --batch-size 2
 ```
 
 The prediction runner also sets the following PyTorch allocator option unless it
@@ -398,13 +282,17 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 - Limit inference thread pools and avoid clearing the CUDA cache on every batch.
 - Normalize cumulative CPU Viterbi scores to preserve float32 decoding precision.
 
-The [version history](docs/versions.md) records V1.0.1 and V1.0.2 changes.
+The [version history](docs/versions.md) records changes through V1.1.2.
 
 ## Troubleshooting
 
-If `mamba-ssm` or `causal-conv1d` fails to install, follow the validated wheel-based path in [docs/oriongeno-installation-success-notes.md](docs/oriongeno-installation-success-notes.md). Also confirm that the CUDA runtime, PyTorch build, and NVIDIA driver are compatible.
+If the GPU is unavailable or a native extension fails to load, check the
+activated environment, CUDA-enabled PyTorch, and driver as described in the
+[installation guide](docs/oriongeno-installation-success-notes.md#verify-the-installation).
 
-If prediction fails before inference starts, check that `--genome`, `--checkpoint`, and `--output` are set correctly, and that the checkpoint path points to the exact lineage-specific checkpoint directory you want to use.
+If scoring fails, make sure `--checkpoint` points to the complete lineage
+directory, with the matching `filter/` files. For gene prediction, use
+`--window-sizing legacy` with a positive `--flank`.
 
 ## Documentation
 
@@ -419,15 +307,15 @@ If prediction fails before inference starts, check that `--genome`, `--checkpoin
 ## License
 
 OrionGeno is distributed under the **OrionGeno Non-Commercial License (Academic & Non-Commercial Use Only)**.
-The code and model weights in this repository are personal/academic research achievements.
+The code and model weights are personal/academic research achievements.
 To prevent unauthorized commercial exploitation, this project is released under a non-commercial license.
 Commercial use requires a separate license.
 
-1. **Academic & Non-Commercial Use**: You are free to use, modify, and distribute the software **strictly** for non-commercial, academic, and scientific research purposes, in compliance with this license.
+1. **Academic & Non-Commercial Use**: You may use, copy, and modify the software for academic research, education, and non-commercial science under the [license](LICENSE). See the license for distribution terms.
 
 2. **Commercial Use**: Any commercial utilization, including but not limited to selling the software, integrating it into commercial platforms, using it for enterprise internal production, or providing paid cloud services, is **strictly prohibited** without prior written permission and a separate commercial license from BGI-Research.
 
-*For commercial licensing inquiries and formal cooperation, please [contact the development team](mailto:yinpeng@genomics.cn).*
+*For commercial licensing inquiries and formal cooperation, please use the BGI-Research contact listed in the [license](LICENSE).*
 
 ## Citation
 
@@ -435,4 +323,4 @@ If you use this codebase, or otherwise find our work valuable, please cite Orion
 
 Lin Liu, Xudong Cai, Shengfu Wang, Yuan Deng, Yiwen Wu, Youliang Pan, Jieyu Wang, Chao Zhang, Haopeng Xia, Nongzhang Tan, Kui Su, Yang Liu, Xuping Zhou, Longqi Liu, Tong Wei, Yong Zhang, Qiye Li, Yuxiang Li, Peng Yin, Xun Xu. Advancing ab initio genome annotation with OrionGeno. Preprint at bioRxiv https://doi.org/10.64898/2026.04.26.720859 (2026).
 
-If you have any questions, please contact: yinpeng@genomics.cn
+For questions about OrionGeno, please open a [GitHub issue](https://github.com/BGIResearch/OrionGeno/issues).

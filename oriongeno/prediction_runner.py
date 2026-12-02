@@ -3,18 +3,33 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import gc
+from functools import partial
 import json
 import logging
 import os
 import sys
+from tempfile import TemporaryFile
 import time
 
 import numpy as np
+from .data_processing.bounded_storage import allocate_array
 
 from .inference_runtime import predict_with_memory_backoff
+from .coding_prob_export import CodingProbBuffer, CodingProbExporterV3
+from .repeat_modes import (
+    add_repeat_decoder_arguments,
+    get_repeat_class_names,
+    repeat_decoder_options,
+    repeat_output_requested,
+    selected_repeat_head,
+    validate_repeat_output_options,
+)
 
 from .cli_config import (
+    add_gene_filter_arguments,
     auto_nonnegative_int,
     auto_positive_int,
     check_file_exists,
@@ -169,12 +184,16 @@ class PredictionContext:
         model_seq_len,
         batch_size,
         strands,
-        species_name,
         parallel_factor,
         output_gene,
         output_repeat,
         gene_filter_mode,
         hmm_decode_batch=0,
+        repeat_head="repeat",
+        repeat_class_names=None,
+        repeat_decoder="viterbi",
+        repeat_switch_penalty=2.0,
+        genetic_code=1,
     ):
         self.checkpoint_path = checkpoint_path
         self.seq_len = seq_len
@@ -182,12 +201,17 @@ class PredictionContext:
         self.model_seq_len = model_seq_len
         self.batch_size = batch_size
         self.strands = strands
-        self.species_name = species_name
         self.parallel_factor = parallel_factor
         self.output_gene = output_gene
         self.output_repeat = output_repeat
         self.gene_filter_mode = gene_filter_mode
         self.hmm_decode_batch = hmm_decode_batch
+        self.repeat_head = repeat_head
+        self.repeat_class_names = repeat_class_names
+        self.repeat_decoder = repeat_decoder
+        self.repeat_switch_penalty = repeat_switch_penalty
+        from .genetic_code import genetic_code_id
+        self.genetic_code = genetic_code_id(genetic_code)
 
 
 def _trim_prediction_flanks(array, flank_size):
@@ -245,11 +269,17 @@ def _predict_internal_chunks(
     strand_label,
 ):
     if getattr(context, "window_sizing", "legacy") != "legacy":
-        from .window_layout import compact_prediction_groups
+        from oriongeno.window_layout import compact_prediction_groups
         return compact_prediction_groups(predictor, strand_inputs, context,
                                          MAX_CHUNKS_PER_INFERENCE_GROUP)
     max_chunk_count = max(item["x_data"].shape[0] for item in strand_inputs)
     chunk_span = _internal_chunk_span(len(strand_inputs))
+    pool = getattr(getattr(predictor, 'get_prediction_outputs', None), '__self__', None)
+    buffered = (os.environ.get('ORIONGENO_PIPELINE_BUFFERED_GROUPS', '1') == '1'
+                and getattr(pool, 'pipeline_workers', False))
+    if buffered and (len({item['x_data'].shape[0] for item in strand_inputs}) != 1
+                     or len(pool.workers) % len(strand_inputs)):
+        chunk_span = min(chunk_span or max_chunk_count, max(1, 64 // len(strand_inputs)))
     if chunk_span is None or chunk_span >= max_chunk_count:
         chunk_span = max_chunk_count
     internal_total = max(1, int(np.ceil(max_chunk_count / chunk_span)))
@@ -295,37 +325,34 @@ def _predict_internal_chunks(
                 combined_chunks.shape,
             )
 
-        prediction_outputs = predict_with_memory_backoff(
-            predictor, combined_chunks, save=True,
-            output_gene=context.output_gene,
-            output_repeat=context.output_repeat,
-        )
+        if buffered:
+            from .window_pipeline import preserved_slices as slices
+            lengths = [len(chunk) for chunk in sub_chunks]
+            pool._pipeline_task_slices = (slices(lengths, len(pool.workers), pool.task_size)
+                                         if len(set(lengths)) == 1 and len(pool.workers) % len(lengths) == 0
+                                         else None)
+        try:
+            prediction_outputs = predict_with_memory_backoff(
+                predictor, combined_chunks, save=True,
+                output_gene=context.output_gene,
+                output_repeat=context.output_repeat,
+            )
+        finally:
+            if buffered:
+                del pool._pipeline_task_slices
 
         offset = 0
         for item, item_start, item_end in sub_items:
             chunk_count = item_end - item_start
             item_outputs = item.setdefault("prediction_outputs", {})
             output_slice = slice(offset, offset + chunk_count)
-            if context.output_gene:
-                gene_chunk = _as_numpy(prediction_outputs["gene"][output_slice])
-                gene_output = item_outputs.get("gene")
-                if gene_output is None:
-                    gene_output = np.empty(
-                        (item["x_data"].shape[0],) + gene_chunk.shape[1:],
-                        dtype=gene_chunk.dtype,
+            for key, values in prediction_outputs.items():
+                chunk = _as_numpy(values[output_slice])
+                if key not in item_outputs:
+                    item_outputs[key] = allocate_array(
+                        (item["x_data"].shape[0],) + chunk.shape[1:], dtype=chunk.dtype,
                     )
-                    item_outputs["gene"] = gene_output
-                gene_output[item_start:item_end] = gene_chunk
-            if context.output_repeat:
-                repeat_chunk = _as_numpy(prediction_outputs["repeat"][output_slice])
-                repeat_output = item_outputs.get("repeat")
-                if repeat_output is None:
-                    repeat_output = np.empty(
-                        (item["x_data"].shape[0],) + repeat_chunk.shape[1:],
-                        dtype=repeat_chunk.dtype,
-                    )
-                    item_outputs["repeat"] = repeat_output
-                repeat_output[item_start:item_end] = repeat_chunk
+                item_outputs[key][item_start:item_end] = chunk
             offset += chunk_count
 
         del combined_chunks, prediction_outputs, sub_chunks, sub_items
@@ -342,12 +369,45 @@ def _predict_genome_records(
     coordinate_mapper,
     log_prefix="OrionGeno",
     session=None,
+    emit_gene=None,
+    emit_repeat=None,
 ):
     from .prediction_annotator import PredictionAnnotator
 
     inference_seq_dict = {}
 
     predictor = session.get("predictor") if session is not None else None
+    if predictor is not None and getattr(predictor, "repeat_head", "repeat") != getattr(context, "repeat_head", "repeat"):
+        raise ValueError("A prediction session cannot switch repeat heads; create a new session for the selected mode.")
+    if predictor is not None and repeat_decoder_options(predictor) != repeat_decoder_options(context):
+        raise ValueError("A prediction session cannot switch repeat decoding policy; create a new session.")
+    if predictor is not None:
+        checkpoint = getattr(context, 'checkpoint_path', None)
+        previous_checkpoint = getattr(predictor, 'model_path', None)
+        if checkpoint and previous_checkpoint and os.path.abspath(checkpoint) != os.path.abspath(previous_checkpoint):
+            raise ValueError("A prediction session cannot switch checkpoints; create a new session.")
+        if hasattr(context, 'output_gene') and hasattr(context, 'output_repeat'):
+            requested = tuple((["gene"] if context.output_gene else []) +
+                              ([context.repeat_head] if context.output_repeat else []))
+            previous_heads = getattr(predictor, 'output_heads', None)
+            if previous_heads is not None and tuple(previous_heads) != requested:
+                raise ValueError("A prediction session cannot switch output heads; create a new session.")
+        if getattr(predictor, 'genetic_code', 1) != getattr(context, 'genetic_code', 1):
+            raise ValueError("A prediction session cannot switch genetic codes; create a new session.")
+        if (hasattr(context, 'output_gene') and hasattr(predictor, 'hmm')
+                and predictor.hmm != bool(USE_HMM and context.output_gene)):
+            raise ValueError("A prediction session cannot switch gene HMM policy; create a new session.")
+        if (hasattr(context, 'seq_len') and hasattr(predictor, 'seq_len')
+                and predictor.seq_len != context.seq_len):
+            raise ValueError("A prediction session cannot switch window lengths; create a new session.")
+    # Rechecks keep the session's loaded heads fixed, but publish only the
+    # product whose packed prediction requested this scaffold context.
+    emit_gene = context.output_gene if emit_gene is None else bool(emit_gene)
+    emit_repeat = context.output_repeat if emit_repeat is None else bool(emit_repeat)
+    if emit_gene and not context.output_gene:
+        raise ValueError("Gene emission requires the gene output head.")
+    if emit_repeat and (not context.output_repeat or repeat_writer is None):
+        raise ValueError("Repeat emission requires the selected repeat writer and head.")
     if predictor is None:
         predictor = PredictionAnnotator(
             model_path=context.checkpoint_path,
@@ -357,10 +417,16 @@ def _predict_genome_records(
             temp_dir=None,
             genome=genome,
             upper_only=UPPER_ONLY,
-            species_name=context.species_name,
             strand="+",
             parallel_factor=context.parallel_factor,
             hmm_decode_batch=context.hmm_decode_batch,
+            repeat_head=getattr(context, "repeat_head", "repeat"),
+            repeat_decoder=getattr(context, "repeat_decoder", "viterbi"),
+            repeat_switch_penalty=getattr(context, "repeat_switch_penalty", 2.0),
+            genetic_code=getattr(context, "genetic_code", 1),
+            gene_tracks=getattr(context, 'gene_tracks', None),
+            output_heads=tuple((["gene"] if context.output_gene else []) +
+                               ([context.repeat_head] if context.output_repeat else [])),
         )
     else:
         predictor.genome = genome
@@ -485,11 +551,14 @@ def _predict_genome_records(
                         context.flank_size,
                     )
 
-                    if context.output_gene:
+                    if emit_gene:
                         effective_labels = _trim_prediction_flanks(
                             item["prediction_outputs"]["gene"],
                             context.flank_size,
                         )
+                        if getattr(context,'coding_exporter',None) is not None:
+                            coding = _trim_prediction_flanks(item['prediction_outputs']['coding'],context.flank_size)
+                            context.coding_exporter.add_coding(coding,coords,strand,inference_seq_dict,coordinate_mapper)
                         if "prediction_lengths" in item:
                             from .window_layout import compact_core_rows
                             effective_labels = compact_core_rows(effective_labels, item, context.flank_size)
@@ -512,8 +581,28 @@ def _predict_genome_records(
                                 for audit in getattr(predictor, "utr_repair_audit", []):
                                     handle.write(json.dumps({**audit, "pass": log_prefix}) + "\n")
                         del effective_labels
+                        for secondary in getattr(context, 'secondary_genes', []):
+                            labels = _trim_prediction_flanks(item["prediction_outputs"]['gene' + secondary['suffix']], context.flank_size)
+                            if secondary["exporter"] is not None:
+                                coding = _trim_prediction_flanks(item["prediction_outputs"]['coding' + secondary['suffix']], context.flank_size)
+                                secondary["exporter"].add_coding(coding, coords, strand, inference_seq_dict, coordinate_mapper)
+                            repair = predictor.utr_repair_callback
+                            if repair is not None:
+                                predictor.utr_repair_callback = partial(repair, gene_track=secondary['track'])
+                            try:
+                                secondary["annotation"], secondary["counter"] = predictor.create_gene_annotation(
+                                    y_label=labels, coords=coords, f_chunks=effective_chunks, strand=strand,
+                                    anno=secondary["annotation"], tx_id=secondary["counter"],
+                                    filt=False, allow_boundary_reprediction=False,
+                                )
+                            finally:
+                                predictor.utr_repair_callback = repair
+                            with open(secondary["path"] + ".utr_repairs.jsonl", "a", encoding="utf-8") as handle:
+                                for audit in getattr(predictor, "utr_repair_audit", []):
+                                    handle.write(json.dumps({**audit, "pass": log_prefix}) + "\n")
+                            del labels
 
-                    if context.output_repeat:
+                    if emit_repeat:
                         effective_repeat = _trim_prediction_flanks(
                             item["prediction_outputs"]["repeat"],
                             context.flank_size,
@@ -532,10 +621,20 @@ def _predict_genome_records(
                 del strand_inputs, adapted_seqlen
 
             genome_fasta.one_hot_encoded = None
+            if emit_gene and getattr(context,'coding_exporter',None) is not None:
+                context.coding_exporter.flush(annotation,inference_seq_dict,coordinate_mapper)
+            for secondary in getattr(context, 'secondary_genes', []):
+                if emit_gene and secondary['exporter'] is not None:
+                    secondary['exporter'].flush(secondary['annotation'], inference_seq_dict, coordinate_mapper)
             gc.collect()
 
-    if coordinate_mapper is not None and coordinate_mapper.has_packing and context.output_gene:
+    if coordinate_mapper is not None and coordinate_mapper.has_packing and emit_gene:
         remap_stats = coordinate_mapper.remap_annotation(annotation)
+        for secondary in getattr(context, 'secondary_genes', []):
+            second_stats = coordinate_mapper.remap_annotation(secondary["annotation"])
+            remap_stats["recheck_sequences"] = sorted(
+                set(remap_stats["recheck_sequences"]) | set(second_stats["recheck_sequences"])
+            )
         logging.info(
             "Remapped %s packed transcripts; marked %s transcripts for scaffold re-prediction.",
             remap_stats["remapped_transcripts"],
@@ -575,6 +674,26 @@ def _remove_annotation_sequences(annotation, seq_names):
 
 def run_prediction(args, *, session=None):
     """Predict a FASTA; an internal worker session reuses one fixed model configuration."""
+    from .gene_filter.refilter import reuse_prediction
+    from .coding_prob_export import capture_for_filter
+    if session is None and reuse_prediction(args, run_prediction, 'out'):
+        return
+    with ExitStack() as scratch:
+        scratch.enter_context(capture_for_filter(args))
+        return _run_prediction(args, session=session, scratch=scratch)
+
+
+def _run_prediction(args, *, session, scratch):
+    from .genetic_code import genetic_code_id
+    args.genetic_code = genetic_code_id(getattr(args, "genetic_code", 1))
+    validate_repeat_output_options(args)
+    output_repeat = repeat_output_requested(args)
+    repeat_head = selected_repeat_head(args)
+    if not args.output_gene and not output_repeat:
+        logging.error(
+            "At least one of --output-gene, --output-repeat or --output-hite-repeat must be True."
+        )
+        sys.exit(1)
     _load_runtime_env_config()
     from .inference_runtime import configure_inference_backend, configure_inference_threads
     configure_inference_threads()
@@ -585,6 +704,12 @@ def run_prediction(args, *, session=None):
 
     start_time = time.time()
     checkpoint_path = _resolve_checkpoint_path(args)
+    learned = None
+    from .coding_prob_export import scoring_requested
+    if scoring_requested(args):
+        from .gene_filter.scoring import load_embedded_filter
+
+        learned = load_embedded_filter(checkpoint_path)
     if not getattr(args, "genome", ""):
         logging.error("--genome or ORIONGENO_GENOME is required.")
         sys.exit(1)
@@ -607,9 +732,9 @@ def run_prediction(args, *, session=None):
     seq_len = args.seq_len
     flank_size = args.flank_size
     check_flank_size(flank_size, seq_len)
-    if not args.output_gene and not args.output_repeat:
-        logging.error("At least one of --output-gene or --output-repeat must be True.")
-        sys.exit(1)
+    repeat_class_names = (
+        get_repeat_class_names(checkpoint_path, repeat_head) if output_repeat else None
+    )
     model_seq_len = seq_len + 2 * flank_size
     parallel_factor = _resolve_parallel_factor(args, model_seq_len, seq_len)
     check_parallel_factor(parallel_factor, model_seq_len, core_seq_len=seq_len)
@@ -625,7 +750,6 @@ def run_prediction(args, *, session=None):
     )
 
     strands = PREDICTION_STRANDS
-    species_name = getattr(args, "species_name", "")
     context = PredictionContext(
         checkpoint_path=checkpoint_path,
         seq_len=seq_len,
@@ -633,14 +757,34 @@ def run_prediction(args, *, session=None):
         model_seq_len=model_seq_len,
         batch_size=batch_size,
         strands=strands,
-        species_name=species_name,
         parallel_factor=parallel_factor,
         output_gene=args.output_gene,
-        output_repeat=args.output_repeat,
+        output_repeat=output_repeat,
         gene_filter_mode=args.gene_filter_mode,
         hmm_decode_batch=hmm_decode_batch,
+        repeat_head=repeat_head,
+        repeat_class_names=repeat_class_names,
+        repeat_decoder=getattr(args, "repeat_decoder", "viterbi"),
+        repeat_switch_penalty=getattr(args, "repeat_switch_penalty", 2.0),
+        genetic_code=getattr(args, "genetic_code", 1),
     )
     context.window_sizing = getattr(args, "window_sizing", "legacy")
+    from .checkpoint import checkpoint_gene_tracks
+    from .gene_tracks import prediction_track_paths, select_prediction_gene_tracks
+    available = checkpoint_gene_tracks(checkpoint_path)
+    context.gene_tracks = select_prediction_gene_tracks(getattr(args, 'gene_tracks', None), available)
+    context.secondary_genes = []
+    if args.output_gene and len(context.gene_tracks) > 1:
+        if context.window_sizing != "legacy" or flank_size <= 0:
+            raise ValueError("Multiple gene tracks require legacy windows and a positive flank.")
+        paths = prediction_track_paths(output_path, context.gene_tracks)
+        probability_dirs = json.loads(os.environ.get('ORIONGENO_GENE_TRACK_PROB_DIRS', '{}'))
+        for index, track in enumerate(context.gene_tracks[1:], 1):
+            path = paths[index]
+            prob_dir = probability_dirs.get(track, os.environ.get('ORIONGENO_DUAL_PROB_DIR') if index == 1 else None)
+            context.secondary_genes.append(dict(path=os.path.abspath(path), track=track, suffix=str(index + 1),
+                                                counter=0, exporter=None, probability_dir=prob_dir))
+    logging.info('Selected gene tracks: %s', context.gene_tracks)
     context.model_input_alignment = 1
     if context.window_sizing != "legacy":
         from .window_layout import model_input_alignment
@@ -660,15 +804,13 @@ def run_prediction(args, *, session=None):
         with open(context.boundary_audit_path, "w", encoding="utf-8"):
             pass
 
-    if species_name:
-        logging.info("Species: %s", species_name)
     logging.info("Checkpoint: %s", checkpoint_path)
     logging.info("Genome FASTA: %s", genome_path)
     if args.output_gene:
         logging.info("Gene %s output: %s", annotation_output_format(output_path), output_path)
-    if args.output_repeat:
-        repeat_path = repeat_output_path(output_path)
-        logging.info("Repeat %s output: %s", annotation_output_format(repeat_path), repeat_path)
+    if output_repeat:
+        repeat_path = repeat_output_path(output_path, repeat_head)
+        logging.info("%s %s output: %s", repeat_head, annotation_output_format(repeat_path), repeat_path)
     logging.info("Output window length: %s", seq_len)
     logging.info("Flank size per side: %s", flank_size)
     logging.info("Model input length: %s", model_seq_len)
@@ -680,6 +822,7 @@ def run_prediction(args, *, session=None):
         context.hmm_decode_batch or f"{batch_size} (model-forward batch)",
     )
     logging.info("Gene filter mode: %s", args.gene_filter_mode)
+    logging.info("NCBI genetic code: %s", context.genetic_code)
     logging.info("Sequence group target size: %s", GROUP_TARGET_SIZE)
     logging.info("Use HMM: %s", USE_HMM)
     logging.info("Use uppercase sequence only: %s", UPPER_ONLY)
@@ -707,14 +850,37 @@ def run_prediction(args, *, session=None):
     annotation = Anno(output_path, "oriongeno") if args.output_gene else None
     transcript_counter = 0
     output_seq_dict = {seq_name: len(seqrec.seq) for seq_name, seqrec in genome.items()}
+    def probability_exporter(path, diagnostic_dir=None):
+        if learned is not None:
+            stream = scratch.enter_context(TemporaryFile(dir=os.path.dirname(path), buffering=0))
+            return CodingProbExporterV3(None, output_seq_dict, os.path.basename(path), crop_bp=2048,
+                                        buffer=CodingProbBuffer(stream))
+        if diagnostic_dir is not None:
+            return CodingProbExporterV3(diagnostic_dir, output_seq_dict, os.path.basename(path),
+                                        crop_bp=context.coding_exporter.crop_bp)
+        return CodingProbExporterV3.from_env(path, output_seq_dict)
+
+    context.coding_exporter = probability_exporter(output_path) if args.output_gene else None
+    for secondary in context.secondary_genes:
+        path = secondary["path"]
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        secondary["annotation"] = Anno(path, "oriongeno")
+        with open(path + ".utr_repairs.jsonl", "w", encoding="utf-8"):
+            pass
+        if context.coding_exporter is not None:
+            secondary["exporter"] = probability_exporter(path, secondary['probability_dir'] or path + '.probabilities')
+    if context.coding_exporter is not None:
+        CodingProbExporterV3.check_context(context)
     id_prefix = ""
     repeat_writer = (
         RepeatGffWriter(
             output_path,
             id_prefix,
             coordinate_mapper=coordinate_mapper,
+            repeat_head=context.repeat_head,
+            class_names=context.repeat_class_names,
         )
-        if args.output_repeat
+        if output_repeat
         else None
     )
 
@@ -728,17 +894,29 @@ def run_prediction(args, *, session=None):
         session=session,
     )
 
-    recheck_sequences = set(remap_stats["recheck_sequences"])
-    if repeat_writer is not None:
-        recheck_sequences.update(repeat_writer.consume_recheck_sequences())
-    recheck_sequences = sorted(recheck_sequences)
-    if recheck_sequences:
+    gene_recheck_sequences = sorted(set(remap_stats["recheck_sequences"]))
+    repeat_recheck_sequences = (
+        sorted(set(repeat_writer.consume_recheck_sequences()))
+        if repeat_writer is not None else []
+    )
+    for product, recheck_sequences in (
+        ("gene", gene_recheck_sequences), ("repeat", repeat_recheck_sequences),
+    ):
+        if not recheck_sequences:
+            continue
         logging.info(
-            "Re-predicting %s original scaffolds whose packed predictions crossed N spacers.",
-            len(recheck_sequences),
+            "Re-predicting %s original scaffolds for %s predictions that crossed N spacers.",
+            len(recheck_sequences), product,
         )
-        _remove_annotation_sequences(annotation, recheck_sequences)
-        if repeat_writer is not None:
+        if product == "gene":
+            _remove_annotation_sequences(annotation, recheck_sequences)
+            for secondary in context.secondary_genes:
+                _remove_annotation_sequences(secondary["annotation"], recheck_sequences)
+                if secondary["exporter"] is not None:
+                    secondary["exporter"].remove_sequences(recheck_sequences)
+            if context.coding_exporter is not None:
+                context.coding_exporter.remove_sequences(recheck_sequences)
+        else:
             repeat_writer.remove_sequences(recheck_sequences)
         recheck_genome = _subset_genome(genome, recheck_sequences)
         annotation, transcript_counter, _ = _predict_genome_records(
@@ -746,24 +924,40 @@ def run_prediction(args, *, session=None):
             context,
             annotation=annotation,
             transcript_counter=transcript_counter,
-            repeat_writer=repeat_writer,
+            repeat_writer=repeat_writer if product == "repeat" else None,
             coordinate_mapper=None,
-            log_prefix="OrionGeno recheck",
+            log_prefix=f"OrionGeno {product} recheck",
             session=session,
+            emit_gene=product == "gene",
+            emit_repeat=product == "repeat",
         )
 
     if args.output_gene:
         logging.info("Predicted transcripts before filtering: %s", len(annotation.transcripts))
-        filter_and_write_outputs(
-            annotation,
-            genome,
-            output_seq_dict,
-            output_path,
-            id_prefix,
-            gene_filter_mode=args.gene_filter_mode,
-        )
 
-    if args.output_repeat:
+        def publish(track):
+            current, path, exporter, prefix = track
+            if exporter is not None:
+                exporter.finish(current, output_seq_dict, None)
+            filter_and_write_outputs(
+                current, genome, output_seq_dict, path, prefix,
+                gene_filter_mode=args.gene_filter_mode, genetic_code=context.genetic_code,
+                gene_filter_threshold=getattr(args, "gene_filter_threshold", None),
+                learned_filter=(exporter.buffer, *learned) if learned is not None else None,
+            )
+
+        tracks = [(annotation, output_path, context.coding_exporter, id_prefix)]
+        namespace_tracks = os.environ.get("ORIONGENO_NAMESPACE_GENE_TRACKS") == "1"
+        tracks.extend((t["annotation"], t["path"], t["exporter"], t["track"] if namespace_tracks else id_prefix)
+                      for t in context.secondary_genes)
+        if learned is not None and len(tracks) > 1:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                list(pool.map(publish, tracks))
+        else:
+            for track in tracks:
+                publish(track)
+
+    if output_repeat:
         repeat_writer.write()
 
 
@@ -776,6 +970,8 @@ def build_predict_parser(prog="main.py"):
         prog=prog,
         description="Run OrionGeno prediction from a genome FASTA and checkpoint.",
     )
+    from .genetic_code import add_genetic_code_argument
+    add_genetic_code_argument(parser)
     parser.add_argument("--window-sizing", choices=("legacy", "compact-short", "compact"),
                         default="legacy", help="Optional N-padding reduction; may change predictions. "
                         "compact-short affects short records; compact also shortens final windows.")
@@ -788,7 +984,8 @@ def build_predict_parser(prog="main.py"):
         "--output",
         dest="out",
         default=env_str("ORIONGENO_OUT", ""),
-        help="Annotation output path (.gff/.gff3 or .gtf, with optional .gz). Repeat output inserts .repeat before the extension.",
+        help=("Gene annotation output path. Selected repeat output uses the same basename "
+              "with .repeat or .hite_repeat before the extension."),
     )
     parser.add_argument(
         "--checkpoint",
@@ -843,6 +1040,8 @@ def build_predict_parser(prog="main.py"):
         default=env_bool("ORIONGENO_PROFILE_HMM", False),
         help="Print per-batch HMM timing breakdowns.",
     )
+    parser.add_argument('--gene-tracks', default=env_str('ORIONGENO_GENE_TRACKS', 'default'),
+                        help='First two saved tracks by default; use all (up to five), or a list such as anno1,anno3.')
     parser.add_argument(
         "--output-gene",
         type=str_to_bool,
@@ -852,22 +1051,14 @@ def build_predict_parser(prog="main.py"):
         "--output-repeat",
         type=str_to_bool,
         default=env_bool("ORIONGENO_OUTPUT_REPEAT", False),
+        help="Write binary repeat annotations; mutually exclusive with --output-hite-repeat.",
     )
     parser.add_argument(
-        "--gene-filter-mode",
-        choices=("strict", "none"),
-        default=env_str(
-            "ORIONGENO_GENE_FILTER_MODE",
-            DEFAULT_GENE_FILTER_MODE,
-        ).lower(),
-        help=(
-            "Gene annotation filtering mode. 'strict' writes only the strict-filtered "
-            "records to --output; 'none' writes unfiltered predictions to --output."
-        ),
+        "--output-hite-repeat",
+        type=str_to_bool,
+        default=env_bool("ORIONGENO_OUTPUT_HITE_REPEAT", False),
+        help="Write overlapping HiTE13 multilabel TE annotations; mutually exclusive with --output-repeat.",
     )
-    parser.add_argument(
-        "--species-name",
-        default=env_str("ORIONGENO_SPECIES_NAME", ""),
-        help="Optional species name used only for species conditioning; it does not select a checkpoint.",
-    )
+    add_repeat_decoder_arguments(parser)
+    add_gene_filter_arguments(parser, DEFAULT_GENE_FILTER_MODE)
     return parser

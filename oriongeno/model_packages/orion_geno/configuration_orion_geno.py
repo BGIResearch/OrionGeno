@@ -3,6 +3,25 @@ from typing import Any, Dict, List, Optional
 from transformers import PretrainedConfig
 
 
+HITE_REPEAT_LABEL_NAMES = (
+    "BACKGROUND", "LTR/Copia", "LTR/Gypsy", "LTR/Other", "DIRS", "PLE",
+    "LINE", "SINE", "TIR", "Crypton", "Helitron", "Maverick/Polinton", "Unknown",
+)
+HITE_REPEAT_TAXONOMY = "te13_multilabel_v1"
+
+
+def validate_hite_repeat_settings(settings):
+    """Validate the fixed 13-channel multilabel metadata contract."""
+    if settings.get("hite_repeat_label_count") != len(HITE_REPEAT_LABEL_NAMES):
+        raise ValueError("HiTE repeat inference requires exactly 13 multilabel channels.")
+    if tuple(settings.get("hite_repeat_label_names") or ()) != HITE_REPEAT_LABEL_NAMES:
+        raise ValueError("HiTE repeat inference requires the 13 saved class names in the fixed TE13 channel order.")
+    if settings.get("hite_repeat_target_mode") != "multilabel":
+        raise ValueError("HiTE repeat inference requires hite_repeat_target_mode=multilabel.")
+    if settings.get("hite_repeat_taxonomy_version") != HITE_REPEAT_TAXONOMY:
+        raise ValueError(f"HiTE repeat inference requires hite_repeat_taxonomy_version={HITE_REPEAT_TAXONOMY}.")
+
+
 class OrionGenoConfig(PretrainedConfig):
     model_type = "orion_geno"
 
@@ -71,6 +90,9 @@ class OrionGenoConfig(PretrainedConfig):
         self.dtype = dtype
 
         self.settings = dict(settings or {})
+        active_repeat_head = self.settings.get("active_repeat_head", "repeat")
+        if active_repeat_head not in {"repeat", "hite_repeat"}:
+            raise ValueError("active_repeat_head must be repeat or hite_repeat.")
 
     def to_dict(self) -> Dict[str, Any]:
         output = super().to_dict()

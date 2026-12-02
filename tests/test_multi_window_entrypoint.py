@@ -36,6 +36,14 @@ def test_schedule_option_is_removed(value):
     assert '--schedule' not in parser.format_help()
 
 
+def test_species_conditioning_option_is_removed():
+    from oriongeno.prediction_runner import build_predict_parser
+
+    for parser in (build_predict_parser(), build_multi_parser()):
+        assert not hasattr(parser.parse_args([]), 'species_name')
+        assert '--species-name' not in parser.format_help()
+
+
 def test_one_gpu_runs_in_process_with_selected_device_and_no_work_directory(monkeypatch, tmp_path):
     from oriongeno import prediction_runner, window_pool
 
@@ -66,15 +74,20 @@ def test_one_gpu_runs_in_process_with_selected_device_and_no_work_directory(monk
     assert not (tmp_path/'output.gff3.windows').exists()
 
 
-def test_initialized_cuda_keeps_isolated_worker_without_remapping_parent(monkeypatch, tmp_path):
+@pytest.mark.parametrize('filter_mode', ['learned', 'none'])
+def test_initialized_cuda_keeps_isolated_worker_without_remapping_parent(monkeypatch, tmp_path, filter_mode):
     from oriongeno import prediction_runner, window_pool
+    from oriongeno.coding_prob_export import export_enabled, ENV_VAR
 
     monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '0,1')
+    monkeypatch.setenv('ORIONGENO_GENE_FILTER_MODE', 'previous')
+    monkeypatch.delenv(ENV_VAR, raising=False)
     monkeypatch.setitem(sys.modules, 'torch', SimpleNamespace(
         cuda=SimpleNamespace(is_initialized=lambda: True)))
     args = build_multi_parser().parse_args([
         '--genome', str(tmp_path/'input.fa'), '--checkpoint', str(tmp_path/'weights'),
         '--output', str(tmp_path/'output.gff3'), '--devices', '1', '--batch-size', '1',
+        '--gene-filter-mode', filter_mode,
     ])
     events = []
 
@@ -83,6 +96,8 @@ def test_initialized_cuda_keeps_isolated_worker_without_remapping_parent(monkeyp
 
         def __init__(self, devices, config, work_dir, **kwargs):
             assert devices == ['1']
+            assert export_enabled()
+            assert window_pool.worker_environment(1)['ORIONGENO_GENE_FILTER_MODE'] == 'learned'
             events.append('created')
 
         def close(self):
@@ -91,12 +106,14 @@ def test_initialized_cuda_keeps_isolated_worker_without_remapping_parent(monkeyp
     def predict(options, session):
         assert isinstance(session['window_pool'], Pool)
         assert os.environ['CUDA_VISIBLE_DEVICES'] == '0,1'
+        assert export_enabled()
         events.append('predicted')
 
     monkeypatch.setattr(window_pool, 'WindowPool', Pool)
     monkeypatch.setattr(prediction_runner, 'run_prediction', predict)
     run_multi_prediction(args)
     assert events == ['created', 'predicted', 'closed']
+    assert os.environ['ORIONGENO_GENE_FILTER_MODE'] == 'previous'
     assert not (tmp_path/'output.gff3.windows').exists()
 
 
@@ -122,10 +139,10 @@ def test_shared_runner_receives_explicit_zero_and_false_over_env(monkeypatch, tm
     assert single.output_repeat is True
 
 
-def test_work_directory_requires_ownership_and_preserves_output(tmp_path):
+def test_work_directory_rejects_unrecognized_content_and_preserves_output(tmp_path):
     work = tmp_path/'work'
     work.mkdir()
-    retained = work/'shard'
+    retained = work/'user-data'
     retained.mkdir()
     (retained/'input.fa').write_text('user data')
     output = tmp_path/'output.gff3'

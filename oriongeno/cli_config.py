@@ -22,6 +22,33 @@ def str_to_bool(value):
     raise argparse.ArgumentTypeError("Boolean value expected.")
 
 
+def score_threshold(value):
+    value = float(value)
+    if not 0 <= value <= 1:
+        raise argparse.ArgumentTypeError("The transcript score threshold must be between 0 and 1.")
+    return value
+
+
+def _gene_filter_mode(value):
+    if value not in ("none", "learned"):
+        raise argparse.ArgumentTypeError("Gene filter mode must be none or learned.")
+    return value
+
+
+def add_gene_filter_arguments(parser, default_mode):
+    parser.add_argument(
+        "--gene-filter-mode", type=_gene_filter_mode, choices=("none", "learned"),
+        default=env_str("ORIONGENO_GENE_FILTER_MODE", default_mode).lower(),
+        help="Both modes score coding transcripts. None keeps candidates and learned applies a cutoff. "
+             "Learned reuses existing scored annotations.",
+    )
+    parser.add_argument(
+        "--gene-filter-threshold", type=score_threshold,
+        default=os.environ.get("ORIONGENO_GENE_FILTER_THRESHOLD") or None,
+        help="Learned score cutoff (inclusive, 0 to 1). Only learned removes candidates.",
+    )
+
+
 def is_auto(value):
     return isinstance(value, str) and value.strip().lower() in AUTO_VALUES
 

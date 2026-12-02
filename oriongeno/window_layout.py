@@ -68,7 +68,7 @@ def compact_prediction_groups(predictor, strand_inputs, context, max_chunks=0):
                     if hasattr(values, "detach"):
                         values = values.detach().cpu().numpy()
                     if head not in destination:
-                        destination[head] = np.zeros(item["x_data"].shape[:2], dtype=values.dtype)
+                        destination[head] = np.zeros(item["x_data"].shape[:2] + values.shape[2:], dtype=values.dtype)
                     start = 0 if item["strand"] == "+" else item["x_data"].shape[1] - length
                     destination[head][index, start:start + length] = values[row]
     logging.info("Window sizing %s: model bases %d -> %d (%.2f%% fewer)",

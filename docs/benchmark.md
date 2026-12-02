@@ -1,5 +1,8 @@
 # Benchmark
 
+These results were published with OrionGeno V1.0.2. The tables list the
+checkpoints used for each species.
+
 [Per-species results (CSV)](benchmark-data/benchmark.csv) ·
 [Mean results (CSV)](benchmark-data/benchmark-summary.csv)
 

@@ -1,5 +1,16 @@
 # Version history
 
+## OrionGeno V1.1.2
+
+| Area | Changes |
+| --- | --- |
+| Installation | The Conda package was tested on Linux x86-64 and AArch64 with NVIDIA GPUs. The [installation guide](oriongeno-installation-success-notes.md) includes commands for use after Bioconda publication. |
+| Docker | The 1.1.2 image uses native Linux x86-64 and ARM64 packages. The [Docker guide](oriongeno-installation-success-notes.md#docker) covers GPU prediction and re-filtering. |
+| Checkpoints | The Vertebrate, Invertebrate, and Microbes directories contain weights, lineage defaults, and matching transcript filters. |
+| Gene tracks | Select tracks with `--gene-tracks`. Checkpoint directories write separate annotations for each track. |
+| Transcript filtering | Both `none` and `learned` score coding transcripts. `learned` also writes a filtered copy using the model cutoff or `--gene-filter-threshold`. Existing scored annotations can be re-filtered without a GPU. |
+| Execution | `oriongeno predict` and `oriongeno multi` run gene prediction on one host. The multi-node scheduler supports repeat-only runs. |
+
 ## OrionGeno V1.0.2 — 2026-10-14
 
 This version updates the sequence-prediction engine, with inference speed and

@@ -1,0 +1,3 @@
+# Dependencies for transcript scoring with a lineage checkpoint directory.
+scipy
+xgboost

@@ -1,7 +1,7 @@
-"""Prediction GFF3 serialization with consistent gene and transcript identifiers.
+"""Prediction GFF3 serialization aligned with the external-evidence schema.
 
 Only the representation changes: exon/CDS coordinates and CDS phase are retained.
-The OrionGeno source and OG namespace identify sequence-predicted models.
+The source and OG namespace distinguish predicted models from evidence loci.
 """
 
 from collections import defaultdict
@@ -49,7 +49,7 @@ def _inferred_exons(features):
     return exons
 
 
-def prediction_gff3_rows(rows, genome=None, gene_prefix=PREDICTION_GENE_PREFIX):
+def evidence_style_prediction_rows(rows, genome=None, gene_prefix=PREDICTION_GENE_PREFIX):
     """Yield gene, mRNA, all exons, then all CDS rows for each predicted model.
 
     Input can be the internal GTF rows, older public GFF3, or this same schema.
@@ -89,7 +89,7 @@ def prediction_gff3_rows(rows, genome=None, gene_prefix=PREDICTION_GENE_PREFIX):
     yield from _render_prediction_models(genes, transcripts, children, genome, gene_prefix)
 
 
-def annotation_prediction_rows(annotation, genome=None, gene_prefix=PREDICTION_GENE_PREFIX):
+def annotation_prediction_rows(annotation, genome=None, gene_prefix=PREDICTION_GENE_PREFIX, genetic_code=1):
     """Serialize native annotation objects directly, without GTF rows or parsing.
 
     Historical Transcript containers store feature columns in lists. Only their
@@ -100,7 +100,8 @@ def annotation_prediction_rows(annotation, genome=None, gene_prefix=PREDICTION_G
     for tx in annotation.transcripts.values():
         row = [tx.chr, "OrionGeno", "mRNA", str(tx.start), str(tx.end),
                ".", tx.strand, ".", "."]
-        transcripts[tx.id] = (row, {}, tx.gene_id)
+        attrs = {"transl_table": str(genetic_code)} if genetic_code != 1 else {}
+        transcripts[tx.id] = (row, attrs, tx.gene_id)
         if tx.gene_id in annotation.gene_gtf:
             genes[tx.gene_id] = [str(value) for value in annotation.gene_gtf[tx.gene_id][:8]] + ["."]
         for feature in {"exon", "CDS"} | _UTR_FEATURES:
@@ -175,25 +176,28 @@ def _render_prediction_models(genes, transcripts, children, genome, gene_prefix)
                     segment[1], segment[2] = "OrionGeno", feature
                     if feature != "CDS":
                         segment[7] = "."
-                    segment[8] = format_gff3_attributes([
+                    segment_attrs = [
                         ("Parent", tx_id), ("ID", f"{tx_id}:{feature}:{segment_number}"),
-                    ])
+                    ]
+                    if feature == "CDS" and attrs.get("transl_table"):
+                        segment_attrs.append(("transl_table", unquote(attrs["transl_table"])))
+                    segment[8] = format_gff3_attributes(segment_attrs)
                     yield segment
 
 
 def write_prediction_rows(rows, output_path, genome=None, gene_prefix=PREDICTION_GENE_PREFIX):
     """Write imported prediction rows using the shared schema."""
-    normalized = prediction_gff3_rows(rows, genome=genome, gene_prefix=gene_prefix)
-    _write_formatted_rows(normalized, output_path)
+    normalized = evidence_style_prediction_rows(rows, genome=genome, gene_prefix=gene_prefix)
+    write_formatted_rows(normalized, output_path)
 
 
-def write_prediction_annotation(annotation, output_path, genome=None, gene_prefix=PREDICTION_GENE_PREFIX):
+def write_prediction_annotation(annotation, output_path, genome=None, gene_prefix=PREDICTION_GENE_PREFIX, genetic_code=1):
     """Write native prediction objects directly to the requested output format."""
-    normalized = annotation_prediction_rows(annotation, genome=genome, gene_prefix=gene_prefix)
-    _write_formatted_rows(normalized, output_path)
+    normalized = annotation_prediction_rows(annotation, genome=genome, gene_prefix=gene_prefix, genetic_code=genetic_code)
+    write_formatted_rows(normalized, output_path)
 
 
-def _write_formatted_rows(normalized, output_path):
+def write_formatted_rows(normalized, output_path):
     path = os.fspath(output_path).lower()
     if path.endswith(".gz"):
         path = path[:-3]
@@ -229,7 +233,7 @@ def main(argv=None):
     from Bio import SeqIO
     from .fasta_io import open_fasta_text
 
-    parser = argparse.ArgumentParser(description="Normalize an existing OrionGeno prediction as gene/transcript/CDS GFF3.")
+    parser = argparse.ArgumentParser(description="Align an existing OrionGeno prediction with the evidence GFF schema.")
     parser.add_argument("--input", required=True, help="Existing prediction GFF3/GTF, optionally .gz.")
     parser.add_argument("--output", required=True, help="New GFF3/GTF output, optionally .gz.")
     parser.add_argument("--genome", help="Genome FASTA for StartCodon/StopCodon attributes; existing values are otherwise retained.")

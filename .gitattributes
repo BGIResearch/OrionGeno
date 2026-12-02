@@ -1,2 +1,4 @@
 * text=auto eol=lf
 *.pkl binary
+tests/Arabidopsis_thaliana export-ignore
+oriongeno/model_packages/*.pkl export-ignore

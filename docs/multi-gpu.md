@@ -2,12 +2,14 @@
 
 ## Multiple GPUs on one node
 
+Use GPUs on the same host for gene prediction, including runs with both gene tracks.
+
 ```bash
 oriongeno multi \
   --genome genome.fna \
-  --checkpoint model-weights/checkpoints/oriongeno_mammals \
+  --checkpoint model-weights/checkpoints/1.1.2/Vertebrate \
   --output results/oriongeno.gff3 \
-  --devices 0,1 \
+  --devices 0,1 --gene-tracks anno1,anno2 --gene-filter-mode learned \
   --batch-size auto \
   --hmm-decode-batch auto
 ```
@@ -22,30 +24,30 @@ after a successful run. Failed runs retain their temporary files.
 
 ## Multiple nodes
 
-Launch one OrionGeno process per node. Each process controls the GPUs listed
+V1.1.2 supports repeat-only prediction across nodes. Choose a checkpoint with a
+trained repeat head. Launch one OrionGeno process per node. Each process controls the GPUs listed
 in `--devices`. All nodes must see the same input files, checkpoint, output
 path, and work directory.
 
 For two nodes with two GPUs each, run this on node 0:
 
 ```bash
-oriongeno multi-node \
+oriongeno multi \
   --genome /shared/genome.fna \
-  --checkpoint /shared/model-weights/oriongeno_mammals \
+  --checkpoint /shared/model-weights/checkpoints/1.1.2/Vertebrate \
   --output /shared/results/oriongeno.gtf \
   --work-dir /shared/work/oriongeno \
   --devices 0,1 \
-  --num-nodes 2 --node-rank 0
+  --num-nodes 2 --node-rank 0 \
+  --output-gene False --output-repeat True
 ```
 
-Run the same command on node 1 with `--node-rank 1`. Multi-node prediction
-uses FASTA-record shards and shared coordination files. Rank 0 combines the
-completed GTF outputs.
+Run the same command on node 1 with `--node-rank 1`. Each FASTA record runs
+on one worker. Rank 0 combines the repeat annotations into
+`/shared/results/oriongeno.repeat.gtf`.
 
-The existing `oriongeno multi ... --num-nodes ... --node-rank ...` interface
-also selects this scheduler. `--num-nodes auto --node-rank auto` reads supported
-SLURM, OpenMPI, PMI, or torchrun environment values. The launcher must start
-one OrionGeno process per node.
+`--num-nodes auto --node-rank auto` reads supported SLURM, OpenMPI, PMI, or
+torchrun environment values. The launcher must start one OrionGeno process per node.
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |

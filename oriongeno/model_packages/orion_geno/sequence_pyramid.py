@@ -205,8 +205,10 @@ class SequencePyramidDecoder(nn.Module):
             self.species_projector = None
 
     def forward(self, x, skip_connections, species_embedding=None):
-        if x.dim() == 3 and x.shape[1] != skip_connections["scale_1"].shape[1]:
-            x = x.permute(0, 2, 1)
+        # The sequence model always returns [batch, length, channels]. A short
+        # contig's encoded length can equal the encoder channel count, so the
+        # tensor layout cannot be inferred by comparing dimension sizes.
+        x = x.permute(0, 2, 1)
 
         output_channels = self.stages[-1].output_block.convolution.out_channels
         if self.species_projector is not None:

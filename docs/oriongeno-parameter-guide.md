@@ -1,66 +1,54 @@
 # OrionGeno Parameter Guide
 
-This guide documents the current prediction interface. OrionGeno now uses an
-explicit checkpoint path; `--species-name` is optional and is used only for
-species conditioning when the checkpoint supports it.
-
-`oriongeno`, `python -m oriongeno`, and `python main.py` provide the same
-prediction interface. Use `--help` for the complete command reference.
+OrionGeno 1.1.2 uses the lineage checkpoint supplied with `--checkpoint`.
+The installed `oriongeno` command and `python -m oriongeno` accept the
+same arguments. From a source checkout you can also use `python main.py`.
+Use `oriongeno predict --help` or `oriongeno multi --help` for the full reference.
 
 ## Entry Points
 
 Single GPU:
 
 ```bash
-python main.py \
+oriongeno predict \
   --genome /path/to/genome.fna \
-  --output /path/to/output/oriongeno.gtf \
-  --checkpoint /path/to/checkpoint \
-  --length 640000 \
-  --flank 40000 \
-  --batch-size auto \
-  --hmm-decode-batch auto \
-  --output-gene True \
-  --output-repeat False \
-  --species-name Homo_sapiens
+  --output /path/to/output/genes.gff3 \
+  --checkpoint ./model-weights/checkpoints/1.1.2/Vertebrate \
+  --gene-tracks anno1,anno2 --gene-filter-mode learned
 ```
 
-Multiple GPUs:
+Multiple GPUs on one host:
 
 ```bash
-python main.py multi \
+oriongeno multi \
   --genome /path/to/genome.fna \
-  --output /path/to/output/oriongeno.gtf \
-  --checkpoint /path/to/checkpoint \
-  --devices 0,1 \
-  --length 640000 \
-  --flank 40000 \
-  --batch-size auto \
-  --hmm-decode-batch auto \
-  --output-gene True \
-  --output-repeat False \
-  --species-name Homo_sapiens
+  --output /path/to/output/genes.gff3 \
+  --checkpoint ./model-weights/checkpoints/1.1.2/Vertebrate \
+  --devices 0,1 --gene-tracks anno1,anno2 --gene-filter-mode learned
 ```
-
-`--species-name` can be omitted. In that case the species embedding pkl is not
-read. If it is provided, OrionGeno looks up the name in
-`oriongeno/model_packages/species_embeddings_pca_formatted_numpy_float32.pkl` and passes
-the embedding to the model. It never selects a checkpoint.
 
 ## Required Inputs
 
 | Parameter | Default | Description |
 | --- | --- | --- |
-| `--genome` | `ORIONGENO_GENOME` or empty | Input genome FASTA. Required unless the environment variable is set. Plain, `.gz`, and `.bz2` FASTA are supported. |
-| `--output` | `ORIONGENO_OUT` or empty | Gene GFF3 or GTF output path. Required unless the environment variable is set. |
-| `--checkpoint` | `ORIONGENO_CHECKPOINT` or empty | OrionGeno checkpoint directory. Required unless the environment variable is set. |
+| `--genome` | `ORIONGENO_GENOME` or empty | Genome for a new prediction. Plain, `.gz`, and `.bz2` FASTA are supported. |
+| `--output` | `ORIONGENO_OUT` or empty | Path for complete gene annotations (GFF3 or GTF). |
+| `--checkpoint` | `ORIONGENO_CHECKPOINT` or empty | Hugging Face lineage directory for a new prediction. Gene prediction requires the matching filter assets. |
+
+Re-filtering an existing scored annotation requires only the complete output
+path and `--gene-filter-mode learned`. Supply the checkpoint and genome if
+a requested track still needs to be predicted.
 
 ## Prediction Parameters
 
+Defaults below apply when the checkpoint has no saved setting. Explicit
+arguments take precedence over environment variables and checkpoint settings.
+The three 1.1.2 checkpoint directories select `anno1,anno2` and `learned`.
+
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `--genome` | required, or `ORIONGENO_GENOME` | Input genome FASTA. |
-| `--checkpoint` | required, or `ORIONGENO_CHECKPOINT` | Directory containing the model configuration and weights. |
+| `--genome` | `ORIONGENO_GENOME` or empty | Input genome FASTA for a new prediction. |
+| `--checkpoint` | `ORIONGENO_CHECKPOINT` or empty | Hugging Face lineage directory for a new prediction. |
 | `--output` | required, or `ORIONGENO_OUT` | `.gff`/`.gff3` for GFF3, `.gtf` for GTF; optional `.gz`. |
 | `--length` | `640000` | Output window length in bases. |
 | `--flank` | `40000` | Context added on each side of an output window. |
@@ -68,17 +56,18 @@ the embedding to the model. It never selects a checkpoint.
 | `--hmm-decode-batch` | `auto` | HMM batch size; `0` reuses the neural-model batch size. |
 | `--hmm-parallel-factor` | `0` | HMM chunk parallelism; `0` selects it automatically. |
 | `--window-sizing` | `legacy` | `legacy`, `compact-short`, or `compact`. |
-| `--gene-filter-mode` | `none` | `strict` applies coding-structure filtering to the requested output. |
+| `--gene-tracks` | first two saved tracks | Ordered tracks, e.g. `anno1,anno2`, or `all` (up to five). |
+| `--gene-filter-mode` | `none` unless set by the checkpoint | Both modes score coding transcripts. `learned` also writes a filtered copy. |
+| `--gene-filter-threshold` | checkpoint cutoff | In `learned` mode, keep scored transcripts with a score at or above this value (0–1). |
 | `--output-gene` | `True` | Write gene annotations. |
 | `--output-repeat` | `False` | Write repeat annotations beside the gene output. |
-| `--species-name` | empty | Optional species conditioning inside the selected checkpoint. |
+| `--output-hite-repeat` | `False` | Write HiTE repeats with a compatible checkpoint. Select at most one repeat output. |
 | `--profile-hmm` | `False` | Report prediction and HMM timing. |
 
-At least one of `--output-gene` or `--output-repeat` must be `True`.
-
-`legacy` retains the padded inference layout. `compact-short` reduces padding
-for short records; `compact` also shortens final windows. These modes change
-model context and can change predictions.
+Enable at least one output. Each repeat output requires a checkpoint trained
+with the corresponding head. Gene prediction uses `legacy` window sizing and
+a positive flank in both filter modes. For repeat-only runs, `compact-short`
+reduces padding for short records and `compact` also shortens final windows.
 
 Positive and negative strand chunks can share a sequence group. Neural model
 batches and HMM decoding batches are sized independently; memory backoff keeps
@@ -105,39 +94,47 @@ Fragmented assemblies can be packed into pseudo-contigs before prediction.
 Predictions crossing an artificial N spacer are discarded, and affected
 scaffolds are re-predicted independently before coordinates are restored.
 
-The existing whole-record, shared-filesystem workflow is available through
-`oriongeno multi-node`. It supports `--num-nodes`, `--node-rank`,
-`--distributed-timeout`, and `--distributed-poll-interval`. The same arguments
-on `oriongeno multi` select that workflow. See
-[multi-GPU and multi-node execution](multi-gpu.md) for commands.
-
-In the multi-node workflow, packed/recheck staging FASTA files are removed
-after shard inputs are created. Set `ORIONGENO_KEEP_TEMP_FASTA=1` to retain
-them. Temporary shard identifiers use `partN.` or `recheckN.` prefixes;
-final ID normalization removes these prefixes from the merged output.
+For repeat-only prediction across nodes, run `oriongeno multi` with
+`--num-nodes` and `--node-rank`. The scheduler assigns whole FASTA records
+to workers on a shared filesystem. See [multi-GPU and multi-node prediction](multi-gpu.md).
 
 ## Outputs
 
-Gene GFF3 or GTF output is written exactly to `--output` when `--output-gene True`:
+Use `.gff` or `.gff3` for GFF3 output and `.gtf` for GTF. Append `.gz` to
+write compressed annotations. Gene annotations include genes, transcripts,
+exons and CDS. Exon intervals include UTR sequence.
 
-```text
-/path/to/output/oriongeno.gtf
+With `--gene-tracks anno1,anno2 --output genes.gff3`, each track has its own output.
+
+| Track | Full annotation | Additional file in `learned` mode |
+| --- | --- | --- |
+| `anno1` | `genes.gff3` | `genes.filtered.gff3` |
+| `anno2` | `genes.anno2.gff3` | `genes.anno2.filtered.gff3` |
+
+Both `none` and `learned` score each coding transcript, including individual
+isoforms. In GFF3, the source in column 2 is `OrionGeno`. Column 9 on each
+coding transcript records `learned_score` and `learned_threshold` to four
+decimal places. The full annotation records the model cutoff. Each filtered
+copy records the cutoff applied to it. Noncoding transcripts pass through.
+
+To change the cutoff on an existing scored annotation, use the complete output
+path from the original run:
+
+```bash
+oriongeno predict --output genes.gff3 --gene-filter-mode learned --gene-filter-threshold 0.05
 ```
 
-Repeat output is written beside it when `--output-repeat True`:
+A transcript passes if its score is at least the cutoff. OrionGeno reads the
+original candidates each time, so lowering the threshold can restore a
+previously filtered transcript. Keep `genes.gff3.filter_scores.tsv` and
+`genes.gff3.filter.json` beside the GFF3 (and each other track's matching
+files) to retain the full-precision scores and model cutoff. A standalone
+scored GFF3 uses the precision recorded in its attributes.
 
-```text
-/path/to/output/oriongeno.repeat.gtf
-```
-
-Multi-node merges are staged inside `--work-dir` first. Final output files are
-replaced only after all initial shards, any cross-N re-prediction shards, and
-final merges succeed. This prevents a failed re-prediction run from leaving a
-partially replaced user-facing GTF.
-
-Use `.gff` or `.gff3` for GFF3 output, or `.gtf` for GTF. An additional `.gz`
-extension enables compression. For example, `results/oriongeno.gff3` produces
-`results/oriongeno.repeat.gff3` when repeat output is enabled.
+With `--output-repeat True`, `genes.gff3` produces `genes.repeat.gff3`.
+The corresponding HiTE output is `genes.hite_repeat.gff3` when
+`--output-hite-repeat True` is selected. On multiple nodes, rank 0 writes the
+repeat annotation after the record shards and any re-predictions finish.
 
 ## Fragmented Assemblies
 
@@ -165,7 +162,7 @@ when positive and negative strands are queued together. Lower this value on
 hosts with limited CPU RAM:
 
 ```bash
-ORIONGENO_SEQUENCE_GROUP_SIZE=4000000 python main.py ...
+ORIONGENO_SEQUENCE_GROUP_SIZE=4000000 oriongeno predict ...
 ```
 
 The default is `51200000`.
@@ -180,7 +177,7 @@ sequence group target is small. To cap that peak, OrionGeno splits each sequence
 group into internal inference windows before model prediction and HMM decoding:
 
 ```bash
-ORIONGENO_MAX_CHUNKS_PER_INFERENCE_GROUP=256 python main.py ...
+ORIONGENO_MAX_CHUNKS_PER_INFERENCE_GROUP=256 oriongeno predict ...
 ```
 
 The default is `256`. When `ORIONGENO_BATCH_BOTH_STRANDS=True`, the value is
@@ -204,7 +201,7 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 | `ORIONGENO_GENOME` | Default genome FASTA path. |
 | `ORIONGENO_OUT` | Default output GFF3 or GTF path. |
 | `ORIONGENO_CHECKPOINT` | Default checkpoint directory. |
-| `ORIONGENO_SPECIES_NAME` | Optional species conditioning name. |
+| `ORIONGENO_GENE_TRACKS` | Ordered gene track selection, e.g. `anno1,anno2`. |
 | `ORIONGENO_DEVICES` | Default multi-GPU device list. |
 | `CUDA_VISIBLE_DEVICES` | Fallback multi-GPU device list and per-process GPU visibility. |
 | `ORIONGENO_KEEP_TEMP_FASTA` | Keep packed/recheck staging FASTA files after shard FASTA files are created; default removes them. |
@@ -212,7 +209,8 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 | `ORIONGENO_FLANK_SIZE` | Default flank size. |
 | `ORIONGENO_BATCH_SIZE` | Neural-model batch size; default `auto`. |
 | `ORIONGENO_HMM_DECODE_BATCH` | Independent HMM batch size; default `auto`; `0` reuses the neural batch size. |
-| `ORIONGENO_GENE_FILTER_MODE` | `none` by default; `strict` applies coding-structure filtering. |
+| `ORIONGENO_GENE_FILTER_MODE` | `none` or `learned`. |
+| `ORIONGENO_GENE_FILTER_THRESHOLD` | Override the checkpoint cutoff for `learned` filtering. |
 | `ORIONGENO_HMM_PARALLEL_FACTOR` | Default HMM chunk-parallel override; `0` keeps automatic selection. |
 | `ORIONGENO_HMM_PARALLEL_BACKPOINTERS` | Use compact Python/PyTorch backpointers for time-parallel HMM; default `1`. |
 | `ORIONGENO_PROFILE_HMM` | Print HMM timing breakdowns when truthy. |

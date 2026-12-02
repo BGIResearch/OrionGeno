@@ -1,4 +1,5 @@
 import math
+import logging
 from dataclasses import dataclass
 from functools import partial
 from typing import Optional, Tuple, Union
@@ -7,14 +8,18 @@ import torch
 from torch import nn
 from transformers import PreTrainedModel
 from transformers.utils import ModelOutput
+from ...gene_tracks import configured_gene_tracks, select_gene_tracks, track_module_name
 
-from .configuration_orion_geno import OrionGenoConfig
+from .configuration_orion_geno import OrionGenoConfig, validate_hite_repeat_settings
 from .sequence_pyramid import (
     SequencePyramidDecoder,
     SequencePyramidEncoder,
     encode_tokens_as_one_hot,
 )
 from .species_conditioning import prepare_frozen_species_embedding
+
+
+logger = logging.getLogger(__name__)
 
 try:
     from mamba_ssm.modules.block import Block
@@ -46,8 +51,9 @@ except ImportError:
 class OrionGenoOutput(ModelOutput):
     logits: Optional[Tuple[torch.Tensor, ...]] = None
     gene_logits: Optional[torch.Tensor] = None
+    gene_logits2: Optional[torch.Tensor] = None
+    gene_track_logits: Optional[dict] = None
     repeat_logits: Optional[torch.Tensor] = None
-    boundary_logits: Optional[torch.Tensor] = None
     hidden_states: Optional[torch.Tensor] = None
 
 
@@ -315,6 +321,10 @@ class OrionGenoBackbone(nn.Module):
         self.encoder = SequencePyramidEncoder(config)
         self.sequence_model = OrionSequenceModel(config)
         self.decoder = SequencePyramidDecoder(config)
+        self.gene_tracks = configured_gene_tracks(settings)
+        self.decoder2 = None
+        for index in range(1, len(self.gene_tracks)):
+            setattr(self, track_module_name('decoder', index), SequencePyramidDecoder(config))
 
     def forward(
         self,
@@ -322,6 +332,7 @@ class OrionGenoBackbone(nn.Module):
         species_embedding: Optional[torch.Tensor] = None,
         species_group_ids: Optional[torch.Tensor] = None,
         output_hidden_states: bool = False,
+        gene_track=None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         del species_group_ids
         encoded_features, skip_connections = self.encoder(
@@ -332,21 +343,18 @@ class OrionGenoBackbone(nn.Module):
             encoded_features,
             output_hidden_states=output_hidden_states,
         )
-        decoded_features = self.decoder(
-            sequence_features,
-            skip_connections,
-            species_embedding=species_embedding,
-        )
+        def decode(decoder):
+            features = decoder(sequence_features, skip_connections, species_embedding=species_embedding)
+            if self.use_decoder_skip_connection:
+                if features.shape != encoded_features.shape:
+                    raise ValueError("Decoder skip connection requires equal feature shapes.")
+                features = features + encoded_features
+            return features
 
-        if self.use_decoder_skip_connection:
-            if decoded_features.shape != encoded_features.shape:
-                raise ValueError(
-                    "use_decoder_skip_connection requires decoder and encoder features "
-                    "to share the same shape."
-                )
-            decoded_features = decoded_features + encoded_features
-
-        return decoded_features, all_hidden_states
+        selected = select_gene_tracks(gene_track or self.gene_tracks[0], self.gene_tracks)
+        features = [decode(getattr(self, track_module_name('decoder', self.gene_tracks.index(track))))
+                    for track in selected]
+        return features[0], all_hidden_states, *features[1:]
 
 
 class OrionGenoPreTrainedModel(PreTrainedModel):
@@ -407,16 +415,41 @@ class OrionGenoPreTrainedModel(PreTrainedModel):
     @classmethod
     def from_pretrained(cls, pretrained_model_name_or_path: str, *model_args, **kwargs):
         return_tuple = kwargs.pop("output_loading_info", False)
-        loaded = super().from_pretrained(
+        model, loading_info = super().from_pretrained(
             pretrained_model_name_or_path,
             *model_args,
-            output_loading_info=return_tuple,
+            output_loading_info=True,
             **kwargs,
         )
-        if return_tuple:
-            model, loading_info = loaded
-        else:
-            model, loading_info = loaded, None
+        ignored_auxiliary = sorted(
+            key for key in loading_info.get("unexpected_keys", ())
+            if key.startswith(("boundary_classifier.", "junction_classifier.", "splice_usage_classifier."))
+        )
+        if ignored_auxiliary:
+            logger.info(
+                "Ignoring training-only checkpoint classifiers for inference: %s",
+                ", ".join(ignored_auxiliary),
+            )
+        if hasattr(model, "default_output_heads"):
+            classifiers = {f"{name}_classifier" for name in model.default_output_heads}
+            required = {f"{classifier}.{suffix}" for classifier in classifiers
+                        for suffix in ("weight", "bias")}
+            if 'gene' in model.default_output_heads:
+                required.update(key for key in model.state_dict()
+                                if key.startswith(('backbone.decoder', 'gene_classifier')))
+            missing = set(loading_info.get("missing_keys", ()))
+            mismatched = {
+                item if isinstance(item, str) else item[0]
+                for item in loading_info.get("mismatched_keys", ())
+            }
+            unavailable = sorted(required.intersection(missing | mismatched))
+            if unavailable:
+                raise ValueError(
+                    f"Checkpoint cannot supply the requested {model.default_output_heads!r} heads: "
+                    f"missing or mismatched weights {unavailable}. "
+                    "Inference requires saved weights for the requested classifier; "
+                    "randomly initialized heads are not supported."
+                )
         model._restore_weight_tying()
         if return_tuple:
             return model, loading_info
@@ -450,16 +483,55 @@ class OrionGenoForJointLabeling(OrionGenoPreTrainedModel):
         self.input_channels = input_channels
         self.gene_label_count = int(settings.get("gene_label_count", 20))
         self.repeat_label_count = int(settings.get("repeat_label_count", 2))
+        self.hite_repeat_label_count = int(settings.get("hite_repeat_label_count", 13))
+        self.active_repeat_head = settings.get("active_repeat_head", "repeat")
+        if self.active_repeat_head not in {"repeat", "hite_repeat"}:
+            raise ValueError("active_repeat_head must be repeat or hite_repeat.")
+        if self.gene_label_count != 20:
+            raise ValueError("The gene classifier must have exactly 20 labels.")
+        if self.repeat_label_count != 2:
+            raise ValueError("The repeat classifier must have exactly 2 binary labels.")
+        requested_heads = settings.get("inference_output_heads")
+        if requested_heads is None:
+            # Direct construction keeps all three current inference classifiers.
+            # Omit an unused HiTE classifier when its channel metadata differs.
+            requested_heads = ("gene", "repeat", "hite_repeat")
+            if self.hite_repeat_label_count != 13 and self.active_repeat_head != "hite_repeat":
+                requested_heads = ("gene", "repeat")
+        if (not isinstance(requested_heads, (tuple, list)) or not requested_heads
+                or any(not isinstance(name, str) for name in requested_heads)
+                or len(set(requested_heads)) != len(requested_heads)
+                or any(name not in {"gene", "repeat", "hite_repeat"} for name in requested_heads)):
+            raise ValueError("inference_output_heads must contain unique gene, repeat, or hite_repeat names.")
+        self.inference_output_heads = tuple(requested_heads)
+        if "hite_repeat" in requested_heads:
+            if self.hite_repeat_label_count != 13:
+                raise ValueError("The hite_repeat classifier must have exactly 13 multilabel channels.")
+            if self.active_repeat_head == "hite_repeat" or settings.get("inference_output_heads") is not None:
+                validate_hite_repeat_settings(settings)
+        self.default_output_heads = tuple(
+            name for name in ("gene", self.active_repeat_head) if name in requested_heads
+        )
+        if not self.default_output_heads:
+            raise ValueError("inference_output_heads must include gene or the active repeat classifier.")
+        self.active_repeat_label_count = (
+            self.hite_repeat_label_count if self.active_repeat_head == "hite_repeat"
+            else self.repeat_label_count
+        )
         self.backbone = OrionGenoBackbone(config)
-        self.gene_classifier = nn.Linear(
-            decoder_output_channels,
-            self.gene_label_count,
+        self.gene_tracks = configured_gene_tracks(settings)
+        self.gene_classifier2 = (
+            nn.Linear(decoder_output_channels, self.gene_label_count)
+            if len(self.gene_tracks) > 1 and "gene" in requested_heads else None
         )
-        self.repeat_classifier = nn.Linear(
-            decoder_output_channels,
-            self.repeat_label_count,
-        )
-        self.boundary_classifier = nn.Linear(decoder_output_channels, 2)
+        if 'gene' in requested_heads:
+            for index in range(2, len(self.gene_tracks)):
+                setattr(self, track_module_name('gene_classifier', index),
+                        nn.Linear(decoder_output_channels, self.gene_label_count))
+        for head, width in (("gene", self.gene_label_count), ("repeat", self.repeat_label_count),
+                            ("hite_repeat", self.hite_repeat_label_count)):
+            if head in requested_heads:
+                setattr(self, f"{head}_classifier", nn.Linear(decoder_output_channels, width))
         self.post_init()
         self._restore_weight_tying()
 
@@ -471,8 +543,19 @@ class OrionGenoForJointLabeling(OrionGenoPreTrainedModel):
         species_group_ids: Optional[torch.Tensor] = None,
         output_hidden_states: Optional[bool] = None,
         return_dict: Optional[bool] = None,
+        output_heads: Optional[Tuple[str, ...]] = None,
+        gene_track: Optional[str] = None,
+        gene_tracks=None,
     ) -> Union[Tuple[torch.Tensor, ...], OrionGenoOutput]:
         del attention_mask
+
+        output_heads = self.default_output_heads if output_heads is None else tuple(output_heads)
+        if (not output_heads or len(set(output_heads)) != len(output_heads)
+                or any(name not in self.inference_output_heads for name in output_heads)):
+            raise ValueError("Requested output_heads must be unique, nonempty, and constructed for inference.")
+        repeat_heads = [name for name in output_heads if name in {"repeat", "hite_repeat"}]
+        if len(repeat_heads) > 1:
+            raise ValueError("Select only one repeat output: repeat or hite_repeat.")
 
         return_dict = (
             self.config.use_return_dict if return_dict is None else return_dict
@@ -491,31 +574,46 @@ class OrionGenoForJointLabeling(OrionGenoPreTrainedModel):
             output_size=self.input_channels,
             pad_id=self.config.pad_token_id,
             mask_id=getattr(self.config, "mask_token_id", 10),
-            dtype=self.gene_classifier.weight.dtype,
+            dtype=next(self.parameters()).dtype,
         )
 
-        decoder_features, all_hidden_states = self.backbone(
+        if gene_track is not None and gene_tracks is not None:
+            raise ValueError('Use gene_tracks or the legacy gene_track argument, not both.')
+        selected = select_gene_tracks(gene_tracks if gene_tracks is not None else gene_track, self.gene_tracks)
+        primary = self.gene_tracks[0]
+        decoded_tracks = list(selected) if 'gene' in output_heads else [primary]
+        if repeat_heads and primary not in decoded_tracks:
+            decoded_tracks.append(primary)
+        selection = ('both' if decoded_tracks == ['anno1', 'anno2'] and self.gene_tracks == decoded_tracks
+                     else ','.join(decoded_tracks))
+        backbone_outputs = self.backbone(
             sequence_features,
             species_embedding=species_embedding,
             output_hidden_states=output_hidden_states,
+            **({'gene_track': selection} if decoded_tracks != [primary] else {}),
         )
-        gene_logits = self.gene_classifier(decoder_features)
-        repeat_logits = self.repeat_classifier(decoder_features)
-        boundary_logits = self.boundary_classifier(decoder_features)
+        decoder_features, all_hidden_states = backbone_outputs[:2]
+        features = dict(zip(decoded_tracks, [decoder_features, *backbone_outputs[2:]]))
+        track_logits = {track: getattr(self, track_module_name('gene_classifier', self.gene_tracks.index(track)))(features[track])
+                        for track in selected} if 'gene' in output_heads else {}
+        gene_logits = next(iter(track_logits.values()), None)
+        gene_logits2 = list(track_logits.values())[1] if len(track_logits) > 1 else None
+        repeat_logits = (getattr(self, f"{repeat_heads[0]}_classifier")(features[primary])
+                         if repeat_heads else None)
 
         if not return_dict:
             return (
                 gene_logits,
                 repeat_logits,
-                boundary_logits,
                 decoder_features,
                 all_hidden_states,
-            )
+            ) + tuple(track_logits.values())[1:]
 
         return OrionGenoOutput(
-            logits=(gene_logits, repeat_logits, boundary_logits),
+            logits=(gene_logits, repeat_logits),
             gene_logits=gene_logits,
+            gene_logits2=gene_logits2,
+            gene_track_logits=track_logits if len(track_logits) > 1 else None,
             repeat_logits=repeat_logits,
-            boundary_logits=boundary_logits,
             hidden_states=decoder_features,
         )

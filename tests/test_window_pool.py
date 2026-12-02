@@ -35,7 +35,11 @@ def fake_worker(connection, device, config, environment, log_path):
         if message['output_gene']:
             outputs['gene'] = chunks[:, :, 0].copy()
         if message['output_repeat']:
-            outputs['repeat'] = (chunks[:, :, 0] % 2).astype(np.int8)
+            if config.get('repeat_head') == 'hite_repeat':
+                outputs['repeat'] = np.eye(13, dtype=np.uint8)[chunks[:, :, 0] % 12 + 1]
+                outputs['repeat'][..., 7] = 1
+            else:
+                outputs['repeat'] = (chunks[:, :, 0] % 2).astype(np.int8)
         connection.send({'id': message['id'], 'outputs': outputs, 'seconds': .01})
 
 
@@ -62,6 +66,21 @@ def test_process_pool_preserves_order_heads_and_reuses_workers(tmp_path):
         pool.close()
     assert not any(process.is_alive() for process in processes)
     assert all(process.exitcode == 0 for process in processes)
+
+
+def test_multilabel_worker_transport_preserves_class_axis_and_overlap(tmp_path):
+    chunks = np.broadcast_to(np.arange(11, dtype=np.int16)[:, None, None], (11, 3, 5))
+    pool = WindowPool(['a', 'b'], {'repeat_head': 'hite_repeat'}, tmp_path,
+                      task_size=3, worker_target=fake_worker)
+    try:
+        outputs = pool.predict(chunks, output_gene=False, output_repeat=True)
+    finally:
+        pool.close()
+    expected = np.eye(13, dtype=np.uint8)[chunks[:, :, 0] % 12 + 1]
+    expected[..., 7] = 1
+    np.testing.assert_array_equal(outputs['repeat'], expected)
+    assert outputs['repeat'].shape == (11, 3, 13)
+    assert np.any(outputs['repeat'][..., 1:].sum(-1) == 2)
 
 
 @pytest.mark.parametrize('failure', ['startup_error', 'error', 'crash'])

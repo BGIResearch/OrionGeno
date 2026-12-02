@@ -7,7 +7,7 @@ name = "oriongeno"
 description = "OrionGeno: ab initio eukaryotic gene annotation from genome sequence"
 readme = "README.md"
 requires-python = ">=3.10"
-license = "LicenseRef-OrionGeno-NonCommercial"
+license = "LicenseRef-OrionGeno-NonCommercial-Bioconda"
 license-files = ["LICENSE"]
 dynamic = ["version"]
 dependencies = [
@@ -20,6 +20,8 @@ dependencies = [
     "huggingface_hub>=0.34",
     "safetensors>=0.5",
     "tqdm>=4.66",
+    "scipy",
+    "xgboost",
 ]
 
 [project.scripts]
@@ -35,8 +37,12 @@ version = { attr = "oriongeno.__version__" }
 [tool.setuptools.packages.find]
 include = ["oriongeno*"]
 
-[tool.setuptools.package-data]
-"oriongeno.model_packages" = ["*.pkl"]
+[tool.setuptools]
+include-package-data = false
+
+[tool.ruff.lint.per-file-ignores]
+# Released filter manifests verify this feature implementation by SHA-256.
+"oriongeno/gene_filter/features.py" = ["E731"]
 
 [tool.ruff]
 line-length = 100

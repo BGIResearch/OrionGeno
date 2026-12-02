@@ -1,10 +1,11 @@
 """Prediction and annotation generation utilities for OrionGeno."""
 
 import gc
+import hashlib
+import glob
 import json
 import logging
 import os
-import pickle
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -13,6 +14,7 @@ import torch
 from tqdm import tqdm
 
 from .constants import DEFAULT_SEQUENCE_LENGTH
+from .gene_tracks import configured_gene_tracks, select_prediction_gene_tracks, track_module_name
 from .data_processing.genome_fasta import GenomeSequences
 from .data_processing.state_features import (
     GENE_20_TO_FEATURE,
@@ -22,20 +24,16 @@ from .data_processing.state_features import (
     resolve_utr_boundary_ranges,
 )
 from .genome_annotation import Anno
+from .repeat_modes import HITE_REPEAT_CLASS_NAMES, get_repeat_class_names, repeat_decoder_options
 
 GENE_LABEL_COUNT = 20
 REPEAT_LABEL_COUNT = 2
 BOUNDARY_REPREDICTION_LENGTH_FACTOR = 2
 MODEL_INFERENCE_DTYPE = torch.bfloat16
 HMM_INFERENCE_DTYPE = torch.float32
-INFERENCE_DTYPE = MODEL_INFERENCE_DTYPE
-DEFAULT_SPECIES_EMBEDDING_PATH = os.path.join(
-    os.path.dirname(os.path.realpath(__file__)),
-    "model_packages",
-    "species_embeddings_pca_formatted_numpy_float32.pkl",
-)
-
-
+# Preserve saved parameters and normalization statistics. BF16 is an execution
+# autocast policy, as in training validation, rather than a checkpoint rewrite.
+INFERENCE_DTYPE = torch.float32
 def _env_int(name, default):
     try:
         return int(os.environ.get(name, default))
@@ -82,10 +80,15 @@ class PredictionAnnotator:
         genome_path="",
         genome=None,
         upper_only=True,
-        species_name="",
         strand="+",
         parallel_factor=1,
         hmm_decode_batch=0,
+        repeat_head="repeat",
+        repeat_decoder="viterbi",
+        repeat_switch_penalty=2.0,
+        output_heads=None,
+        genetic_code=1,
+        gene_tracks=None,
     ):
         """Configure the prediction runner.
 
@@ -101,8 +104,28 @@ class PredictionAnnotator:
             upper_only (bool): Whether to ignore lowercase softmask tracks.
             strand (str): Strand to process, either "+" or "-".
             parallel_factor (int): Chunk-parallel factor used by Viterbi.
+            repeat_head (str): Saved classifier to use: "repeat" or "hite_repeat".
+            repeat_decoder (str): Viterbi (default) or raw argmax for repeat labels.
+            repeat_switch_penalty (float): Viterbi class-switch cost in natural-log units.
         """
+        if repeat_head not in {"repeat", "hite_repeat"}:
+            raise ValueError("repeat_head must be repeat or hite_repeat.")
+        self.repeat_head = repeat_head
+        self.output_heads = tuple(output_heads) if output_heads is not None else ("gene", repeat_head)
+        if (not self.output_heads or len(set(self.output_heads)) != len(self.output_heads)
+                or not set(self.output_heads) <= {"gene", repeat_head}):
+            raise ValueError("output_heads must request gene and/or the selected repeat head.")
+        self.repeat_decoder = repeat_decoder
+        self.repeat_switch_penalty = float(repeat_switch_penalty)
+        repeat_decoder_options(self)
+        self.repeat_class_names = ("BACKGROUND", "REPEAT") if repeat_head == "repeat" else None
         self.model_path = model_path
+        available = configured_gene_tracks(self._read_model_config().get('settings', {}))
+        self.gene_tracks = select_prediction_gene_tracks(gene_tracks, available)
+        self.dual_gene_decoder = 'gene' in self.output_heads and len(self.gene_tracks) > 1
+        self.gene_track = self.gene_tracks[0]
+        from .genetic_code import genetic_code_id
+        self.genetic_code = genetic_code_id(genetic_code)
         self.seq_len = seq_len
         self.batch_size = batch_size
         self.adapted_batch_size = batch_size
@@ -110,9 +133,6 @@ class PredictionAnnotator:
         self.genome_path = genome_path
         self.genome = genome
         self.upper_only = upper_only
-        self.species_name = species_name
-        self.species_embedding_key = ""
-        self.species_embedding_vector = None
         self.hmm = hmm
         self.strand = strand
         self.model = None
@@ -128,7 +148,7 @@ class PredictionAnnotator:
         self.hmm_decode_batch = int(hmm_decode_batch) or HMM_DECODE_BATCH_SIZE
         self.sequence_model = None
         self.gene_label_count = GENE_LABEL_COUNT
-        self.repeat_label_count = REPEAT_LABEL_COUNT
+        self.repeat_label_count = REPEAT_LABEL_COUNT if repeat_head == "repeat" else len(HITE_REPEAT_CLASS_NAMES)
         self.hmm_label_count = GENE_LABEL_COUNT
         self.model_device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
         self.cuda_cache_clear_interval = CUDA_CACHE_CLEAR_INTERVAL
@@ -181,10 +201,26 @@ class PredictionAnnotator:
 
         if model_type not in (None, "orion_geno") and not any("OrionGeno" in name for name in architectures):
             raise ValueError(
-                "Only 20-label OrionGeno three-head checkpoints are supported by this pipeline."
+                "This pipeline requires 20 gene labels and the requested repeat classifier."
             )
 
-        from .model_packages import OrionGenoForJointLabeling
+        from .model_packages.orion_geno import OrionGenoConfig, OrionGenoForJointLabeling
+
+        saved_settings = config.get("settings", {}) or {}
+        if self.repeat_head == "hite_repeat" and self.repeat_head in self.output_heads:
+            self.repeat_class_names = get_repeat_class_names(self.model_path, "hite_repeat")
+        elif self.repeat_head in self.output_heads and saved_settings.get("active_repeat_head", "repeat") == "hite_repeat":
+            logging.warning(
+                "Selecting the binary repeat classifier from a checkpoint saved with "
+                "active_repeat_head=hite_repeat. The binary head was inactive during "
+                "HiTE training; its predictions are not HiTE multiclass predictions."
+            )
+
+        # Select before construction, preserving the complete checkpoint config,
+        # including backbone settings and bidirectional weight tying.
+        model_config = OrionGenoConfig.from_dict(config)
+        model_config.settings["active_repeat_head"] = self.repeat_head
+        model_config.settings["inference_output_heads"] = list(self.output_heads)
 
         # low_cpu_mem_usage=True loads checkpoint weights straight into empty
         # tensors and skips the random _init_weights pass that is immediately
@@ -194,12 +230,14 @@ class PredictionAnnotator:
             try:
                 return OrionGenoForJointLabeling.from_pretrained(
                     self.model_path,
+                    config=model_config,
                     dtype=INFERENCE_DTYPE,
                     **extra,
                 )
             except TypeError:
                 return OrionGenoForJointLabeling.from_pretrained(
                     self.model_path,
+                    config=model_config,
                     torch_dtype=INFERENCE_DTYPE,
                     **extra,
                 )
@@ -210,18 +248,24 @@ class PredictionAnnotator:
             model = _from_pretrained()
         settings = getattr(model.config, "settings", {}) or {}
         self.gene_label_count = int(settings.get("gene_label_count", model.gene_label_count))
-        self.repeat_label_count = int(settings.get("repeat_label_count", model.repeat_label_count))
+        self.repeat_label_count = int(model.active_repeat_label_count)
         if self.gene_label_count != GENE_LABEL_COUNT:
             raise ValueError(
                 f"Expected a {GENE_LABEL_COUNT}-label gene head, got {self.gene_label_count}."
             )
-        if self.repeat_label_count != REPEAT_LABEL_COUNT:
+        expected_repeat_labels = REPEAT_LABEL_COUNT if self.repeat_head == "repeat" else len(HITE_REPEAT_CLASS_NAMES)
+        if self.repeat_head in self.output_heads and self.repeat_label_count != expected_repeat_labels:
             raise ValueError(
-                f"Expected a {REPEAT_LABEL_COUNT}-label repeat head, got {self.repeat_label_count}."
+                f"Expected a {expected_repeat_labels}-label {self.repeat_head} head, "
+                f"got {self.repeat_label_count}."
             )
         return model
 
     def _freeze_model(self, model):
+        from .inference_runtime import configure_inference_numerics, configure_mamba_inference_kernels
+
+        configure_inference_numerics()
+        self.inference_kernel_policy = configure_mamba_inference_kernels()
         model.eval()
         model.config.residual_in_fp32 = True
         model.model_dtype = INFERENCE_DTYPE
@@ -262,85 +306,6 @@ class PredictionAnnotator:
                 return torch.cuda.amp.autocast(enabled=False)
             return nullcontext()
 
-    def _species_name_candidates(self):
-        raw_name = (self.species_name or "").strip()
-        candidates = []
-        for candidate in (
-            raw_name,
-            raw_name.replace(" ", "_"),
-            raw_name.replace("_", " "),
-        ):
-            if candidate and candidate not in candidates:
-                candidates.append(candidate)
-        return candidates
-
-    def _load_species_embedding_vector(self):
-        if self.species_embedding_vector is not None:
-            return self.species_embedding_vector
-        if not self.species_name:
-            return None
-        if not os.path.exists(DEFAULT_SPECIES_EMBEDDING_PATH):
-            raise FileNotFoundError(
-                f"Species embedding file does not exist: {DEFAULT_SPECIES_EMBEDDING_PATH}"
-            )
-
-        with open(DEFAULT_SPECIES_EMBEDDING_PATH, "rb") as file_obj:
-            species_embeddings = pickle.load(file_obj)
-        if not isinstance(species_embeddings, dict):
-            raise TypeError(
-                "Species embedding file must contain a dict mapping species names to vectors."
-            )
-
-        species_embedding = None
-        for candidate in self._species_name_candidates():
-            if candidate in species_embeddings:
-                self.species_embedding_key = candidate
-                species_embedding = species_embeddings[candidate]
-                break
-
-        if species_embedding is None:
-            normalized_keys = {
-                str(key).replace(" ", "_"): key for key in species_embeddings.keys()
-            }
-            for candidate in self._species_name_candidates():
-                normalized_candidate = candidate.replace(" ", "_")
-                if normalized_candidate in normalized_keys:
-                    self.species_embedding_key = normalized_keys[normalized_candidate]
-                    species_embedding = species_embeddings[self.species_embedding_key]
-                    break
-
-        if species_embedding is None:
-            examples = ", ".join(list(map(str, species_embeddings.keys()))[:5])
-            raise KeyError(
-                f"Species {self.species_name!r} was not found in "
-                f"{DEFAULT_SPECIES_EMBEDDING_PATH}. Example keys: {examples}"
-            )
-
-        vector = np.asarray(species_embedding, dtype=np.float32).squeeze()
-        if vector.ndim != 1:
-            raise ValueError(
-                f"Species embedding for {self.species_embedding_key!r} must be 1D, "
-                f"got shape {vector.shape}."
-            )
-        self.species_embedding_vector = torch.from_numpy(vector.copy())
-        print(
-            "Species embedding loaded: "
-            f"{self.species_embedding_key} shape={tuple(self.species_embedding_vector.shape)} "
-            f"from {DEFAULT_SPECIES_EMBEDDING_PATH}"
-        )
-        return self.species_embedding_vector
-
-    def _build_species_embedding_batch(self, batch_size):
-        species_embedding = self._load_species_embedding_vector()
-        if species_embedding is None:
-            return None
-        return (
-            species_embedding.to(device=self.model_device, dtype=self._model_dtype())
-            .unsqueeze(0)
-            .expand(batch_size, -1)
-            .contiguous()
-        )
-
     def load_model(self, summary=True):
         """Load the OrionGeno checkpoint and optional 20-label HMM layer.
 
@@ -354,30 +319,29 @@ class PredictionAnnotator:
             self.model_device = self._model_device()
             print(
                 f"Model loaded on {self.model_device}; "
-                f"gene labels={self.gene_label_count}; repeat labels={self.repeat_label_count}"
+                f"gene labels={self.gene_label_count}; {self.repeat_head} labels={self.repeat_label_count}"
             )
             if summary:
                 print(self.sequence_model)
             if self.hmm:
-                from .hmm_layer import GenePredHMMLayer
-
-                self.gene_pred_hmm_layer = GenePredHMMLayer(
-                    label_dim=self.hmm_label_count,
-                    parallel_factor=self.parallel_factor
-                )
-                self.gene_pred_hmm_layer = self.gene_pred_hmm_layer.to(
-                    device=self.model_device,
-                    dtype=self._hmm_dtype(),
-                )
-                self.gene_pred_hmm_layer.cell.recurrent_init()
-                self.gene_pred_hmm_layer.reverse_cell.recurrent_init()
-                print("20-label HMM layer loaded")
+                self.gene_pred_hmm_layer = self._build_gene_hmm()
+                print(f"20-label HMM layer loaded; NCBI genetic code={self.genetic_code}")
                 self.utr_repair_callback = self.repair_utr_region
-            if self.species_name:
-                self._load_species_embedding_vector()
-
         if summary:
             pass
+
+    def _build_gene_hmm(self):
+        from .hmm_layer import GenePredHMMLayer
+        from .genetic_code import genetic_code_codons
+
+        start, stop = genetic_code_codons(self.genetic_code)
+        layer = GenePredHMMLayer(
+            label_dim=self.hmm_label_count, parallel_factor=self.parallel_factor,
+            start_codons=list(start), stop_codons=list(stop),
+        ).to(device=self.model_device, dtype=self._hmm_dtype())
+        layer.cell.recurrent_init()
+        layer.reverse_cell.recurrent_init()
+        return layer
 
     def adapt_batch_size(self, adapted_chunksize):
         """Update the forward-pass batch size for the adapted model window.
@@ -440,11 +404,20 @@ class PredictionAnnotator:
             f_chunk = f_chunk[:, :, :9]
         return f_chunk, coords, model_chunksize
 
-    def _call_sequence_model(self, input_ids):
-        species_embedding = self._build_species_embedding_batch(input_ids.shape[0])
-        if species_embedding is None:
-            return self.sequence_model(input_ids)
-        return self.sequence_model(input_ids, species_embedding=species_embedding)
+    def _call_sequence_model(self, input_ids, gene_track=None):
+        context = (torch.autocast(device_type="cuda", dtype=MODEL_INFERENCE_DTYPE)
+                   if self.model_device.type == "cuda" else nullcontext())
+        with context:
+            kwargs = {}
+            if getattr(self, 'gene_tracks', None):
+                kwargs['gene_tracks'] = self.gene_tracks if gene_track == 'both' else (gene_track or self.gene_track)
+                if gene_track and gene_track != 'both':
+                    kwargs['output_heads'] = ('gene',)
+            elif getattr(self, "dual_gene_decoder", False):
+                kwargs["gene_track"] = gene_track or self.gene_track
+                if kwargs["gene_track"] == "anno2":
+                    kwargs["output_heads"] = ("gene",)
+            return self.sequence_model(input_ids, **kwargs)
 
     def _require_20_label_gene_head(self, gene_head):
         if not torch.is_tensor(gene_head):
@@ -474,31 +447,33 @@ class PredictionAnnotator:
                     return self._require_20_label_gene_head(item[0])
         raise TypeError(f"Could not extract gene logits from model output type {type(model_output)!r}.")
 
-    def _require_2_label_repeat_head(self, repeat_head):
+    def _require_repeat_head(self, repeat_head):
         if not torch.is_tensor(repeat_head):
             raise TypeError(f"Repeat head must be a tensor, got {type(repeat_head)!r}.")
-        if repeat_head.shape[-1] != REPEAT_LABEL_COUNT:
+        if repeat_head.shape[-1] != self.repeat_label_count:
             raise ValueError(
-                f"Repeat head must output exactly {REPEAT_LABEL_COUNT} labels, got {repeat_head.shape[-1]}."
+                f"The selected {self.repeat_head} head must output exactly "
+                f"{self.repeat_label_count} labels, got {repeat_head.shape[-1]}."
             )
         return repeat_head
 
     def _extract_repeat_head(self, model_output):
-        repeat_logits = getattr(model_output, "repeat_logits", None)
+        field = "hite_repeat_logits" if self.repeat_head == "hite_repeat" else "repeat_logits"
+        repeat_logits = getattr(model_output, field, None)
         if repeat_logits is not None:
-            return self._require_2_label_repeat_head(repeat_logits)
+            return self._require_repeat_head(repeat_logits)
         logits = getattr(model_output, "logits", None)
         if logits is not None:
             if isinstance(logits, (tuple, list)) and len(logits) > 1:
-                return self._require_2_label_repeat_head(logits[1])
-            if torch.is_tensor(logits) and logits.shape[-1] == REPEAT_LABEL_COUNT:
-                return self._require_2_label_repeat_head(logits)
+                return self._require_repeat_head(logits[1])
+            if torch.is_tensor(logits) and logits.shape[-1] == self.repeat_label_count:
+                return self._require_repeat_head(logits)
         if isinstance(model_output, (tuple, list)):
+            if len(model_output) > 1 and torch.is_tensor(model_output[1]):
+                return self._require_repeat_head(model_output[1])
             for item in model_output:
-                if torch.is_tensor(item) and item.dim() >= 3 and item.shape[-1] == REPEAT_LABEL_COUNT:
-                    return self._require_2_label_repeat_head(item)
                 if isinstance(item, (tuple, list)) and len(item) > 1 and torch.is_tensor(item[1]):
-                    return self._require_2_label_repeat_head(item[1])
+                    return self._require_repeat_head(item[1])
         raise TypeError(f"Could not extract repeat logits from model output type {type(model_output)!r}.")
 
 
@@ -549,6 +524,66 @@ class PredictionAnnotator:
             )
         return probabilities
 
+    def _decode_repeat_logits(self, logits, nucleotide_chunks):
+        """Decode each complete model window, including flanks, independently.
+
+        Long N runs separate paths. Flanks are removed by the annotation runner
+        after decoding. This is a bounded window path, not a chromosome-wide DP.
+        """
+        if self.repeat_head == "repeat" and self.repeat_decoder == "argmax":
+            return logits.argmax(dim=-1).detach().cpu().numpy().astype(np.int8, copy=False)
+        if self.repeat_head == "hite_repeat" and self.repeat_decoder == "argmax":
+            # Match validation exactly, without sigmoid rounding a tiny
+            # negative logit up to an apparent probability of 0.5.
+            labels = (logits >= 0).detach().cpu().numpy().astype(np.int8, copy=False)
+            labels[..., 0] = ~labels[..., 1:].astype(bool).any(axis=-1)
+            return labels
+        from .repeat_decoder import decode_repeat_probabilities, long_run_barriers
+
+        multilabel = self.repeat_head == "hite_repeat"
+        probabilities = (torch.sigmoid(logits.float()) if multilabel
+                         else torch.softmax(logits.float(), dim=-1)).detach().cpu().numpy()
+        unknown = np.asarray(nucleotide_chunks)[..., 4].astype(bool, copy=False)
+        barriers = long_run_barriers(unknown, min_run=10)
+        return decode_repeat_probabilities(
+            probabilities, mode='raw' if self.repeat_decoder == 'argmax' else self.repeat_decoder,
+            switch_penalty=self.repeat_switch_penalty, barriers=barriers,
+            multilabel=multilabel,
+        ).astype(np.int8, copy=False)
+
+    def _cache_identity(self, inputs, output_gene, output_repeat):
+        """Separate weight, input, ontology and decoder identities in disk caches."""
+        if not hasattr(self, '_checkpoint_cache_identity'):
+            files = {}
+            paths = {os.path.join(self.model_path, 'config.json')}
+            for pattern in ('pytorch_model*.bin', '*.safetensors', '*.index.json'):
+                paths.update(glob.glob(os.path.join(self.model_path, pattern)))
+            for path in sorted(paths):
+                if not os.path.isfile(path):
+                    continue
+                value = hashlib.sha256()
+                with open(path, 'rb') as handle:
+                    for block in iter(lambda: handle.read(8 * 1024 * 1024), b''):
+                        value.update(block)
+                files[os.path.basename(path)] = value.hexdigest()
+            self._checkpoint_cache_identity = files
+        array = np.ascontiguousarray(inputs)
+        policy = {**repeat_decoder_options(self), 'schema': 'independent_hite_multilabel',
+                  'repeat_head': self.repeat_head, 'repeat_class_count': self.repeat_label_count,
+                  'class_names': list(self.repeat_class_names or HITE_REPEAT_CLASS_NAMES),
+                  'threshold': .5, 'n_barrier_min_run': 10,
+                  'gene': bool(output_gene), 'repeat': bool(output_repeat),
+                  'forward_policy': 'fp32_checkpoint_bf16_cuda_autocast_ieee_fp32',
+                  'float32_environment': 'tf32_library_overrides_disabled',
+                  'gene_accumulation_policy': 'fp32_reductions_deterministic_workspace',
+                  'mamba_forward_kernel_policy': getattr(self, 'inference_kernel_policy', None),
+                  'checkpoint': self._checkpoint_cache_identity,
+                  'input_shape': array.shape, 'input_dtype': str(array.dtype),
+                  'input_sha256': hashlib.sha256(array.view(np.uint8)).hexdigest()}
+        if output_gene and getattr(self, 'genetic_code', 1) != 1:
+            policy['genetic_code'] = self.genetic_code
+        return hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()[:24]
+
     def sequence_prediction(
         self,
         inp_chunks,
@@ -556,6 +591,7 @@ class PredictionAnnotator:
         batch_size=None,
         output_gene=True,
         output_repeat=False,
+        both_gene_tracks=False,
     ):
         """Generate raw model-head predictions from OrionGeno.
 
@@ -564,41 +600,47 @@ class PredictionAnnotator:
                 (converted to token ids internally).
             save (bool): A flag to indicate whether the predictions should be saved/loaded to/from a file.
             output_gene (bool): Return gene-head probabilities for downstream HMM/annotation generation.
-            output_repeat (bool): Return repeat-head binary argmax labels without smoothing.
+            output_repeat (bool): Return selected repeat labels under the configured decoder.
 
         Returns:
             torch.Tensor or dict: Gene-head probability tensor for the legacy gene-only path, otherwise a
-            dictionary containing requested heads. Repeat output is already argmax-decoded.
+            dictionary containing requested heads. Repeat output is already decoded.
         """
         if not output_gene and not output_repeat:
             raise ValueError("At least one of output_gene or output_repeat must be True.")
+        requested = ({"gene"} if output_gene else set()) | ({self.repeat_head} if output_repeat else set())
+        if not requested <= set(self.output_heads):
+            raise ValueError("Requested outputs were not constructed; create a predictor with those output_heads.")
         if not batch_size:
             batch_size = self.adapted_batch_size
         batch_size = max(1, int(batch_size))
         gene_predictions = []
+        tracks = getattr(self, 'gene_tracks', ['anno1', 'anno2'])
+        secondary_predictions = [[] for _ in tracks[1:]]
         repeat_predictions = []
-        legacy_gene_only = output_gene and not output_repeat
+        if both_gene_tracks and (not getattr(self, "dual_gene_decoder", False) or not output_gene):
+            raise ValueError("Two gene tracks require a dual decoder checkpoint and gene output.")
+        legacy_gene_only = output_gene and not output_repeat and not both_gene_tracks
+        if both_gene_tracks or getattr(self, "gene_track", "anno1") != "anno1":
+            save = False
 
         print(f"### Model input chunks shape: {inp_chunks.shape}")
-        if (
-            save
-            and self.temp_dir
-            and legacy_gene_only
-            and os.path.exists(f"{self.temp_dir}/sequence_predictions.npz")
-        ):
-            sequence_predictions = np.load(f"{self.temp_dir}/sequence_predictions.npz")
-            sequence_predictions = sequence_predictions["array1"]
-            return sequence_predictions
-
-        heads_cache = f"{self.temp_dir}/sequence_predictions_heads.npz" if self.temp_dir else ""
-        if save and self.temp_dir and not legacy_gene_only and os.path.exists(heads_cache):
-            cached = np.load(heads_cache)
-            result = {}
-            if output_gene:
-                result["gene"] = cached["gene"]
+        cache_suffix = "" if self.repeat_head == "repeat" else "_hite_repeat"
+        policy_key = self._cache_identity(inp_chunks, output_gene, output_repeat) if save and self.temp_dir else ""
+        heads_cache = (
+            f"{self.temp_dir}/sequence_predictions_heads{cache_suffix}_{policy_key}.npz"
+            if self.temp_dir else ""
+        )
+        if save and self.temp_dir and os.path.exists(heads_cache):
+            with np.load(heads_cache) as cached:
+                result = {key: cached[key] for key, wanted in [('gene', output_gene), ('repeat', output_repeat)] if wanted}
+            if output_gene and result['gene'].shape != (*inp_chunks.shape[:2], GENE_LABEL_COUNT):
+                raise ValueError("Cached gene output shape does not match these input windows.")
             if output_repeat:
-                result["repeat"] = cached["repeat"]
-            return result
+                expected = (*inp_chunks.shape[:2], len(HITE_REPEAT_CLASS_NAMES)) if self.repeat_head == 'hite_repeat' else inp_chunks.shape[:2]
+                if result['repeat'].shape != expected:
+                    raise ValueError("Cached repeat output shape/ontology does not match these input windows.")
+            return result['gene'] if legacy_gene_only else result
 
         chunk_count = inp_chunks.shape[0]
         chunk_pos = 0
@@ -616,7 +658,8 @@ class PredictionAnnotator:
                     input_ids = torch.as_tensor(inp_chunks[start_pos:end_pos])
                     input_ids = torch.argmax(input_ids, dim=-1).to(self.model_device)
                     with torch.inference_mode():
-                        model_output = self._call_sequence_model(input_ids)
+                        model_output = (self._call_sequence_model(input_ids, gene_track="both")
+                                        if both_gene_tracks else self._call_sequence_model(input_ids))
                         y_gene = None
                         y_repeat = None
                         if output_gene:
@@ -627,14 +670,28 @@ class PredictionAnnotator:
                                 dtype=probability_dtype,
                             )
                             y_gene = probabilities.detach().to(dtype=torch.float16).cpu()
+                            if both_gene_tracks:
+                                by_track = getattr(model_output, 'gene_track_logits', None)
+                                y_extra = []
+                                for track in tracks[1:]:
+                                    secondary = self._require_20_label_gene_head(
+                                        by_track[track] if by_track is not None else model_output.gene_logits2)
+                                    y_extra.append(self._as_probabilities(secondary, dtype=probability_dtype).detach().to(
+                                        dtype=torch.float16).cpu())
+                                del secondary
                         if output_repeat:
                             repeat_head = self._extract_repeat_head(model_output)
-                            y_repeat = repeat_head.argmax(dim=-1).detach().cpu().numpy()
+                            y_repeat = self._decode_repeat_logits(
+                                repeat_head, inp_chunks[start_pos:end_pos],
+                            )
                             if len(y_repeat.shape) == 1:
                                 y_repeat = np.expand_dims(y_repeat, 0)
                             y_repeat = y_repeat.astype(np.int8, copy=False)
                     if output_gene:
                         gene_predictions.append(y_gene)
+                    if both_gene_tracks:
+                        for parts, values in zip(secondary_predictions, y_extra):
+                            parts.append(values)
                     if output_repeat:
                         repeat_predictions.append(y_repeat)
                     chunk_pos = end_pos
@@ -657,17 +714,13 @@ class PredictionAnnotator:
         result = {}
         if output_gene:
             result["gene"] = torch.cat(gene_predictions, dim=0)
+        if both_gene_tracks:
+            for index, parts in enumerate(secondary_predictions, 1):
+                result[track_module_name('gene', index)] = torch.cat(parts, dim=0)
         if output_repeat:
             result["repeat"] = np.concatenate(repeat_predictions, axis=0)
 
-        if save and self.temp_dir and legacy_gene_only:
-            sequence_predictions = result["gene"]
-            np.savez(
-                f"{self.temp_dir}/sequence_predictions.npz",
-                array1=sequence_predictions.float().numpy(),
-            )
-            return sequence_predictions
-        if save and self.temp_dir and not legacy_gene_only:
+        if save and self.temp_dir:
             cache_result = dict(result)
             if output_gene:
                 cache_result["gene"] = result["gene"].float().numpy()
@@ -706,14 +759,6 @@ class PredictionAnnotator:
 
         hmm_predictions = []
 
-        if (
-            save
-            and self.temp_dir
-            and os.path.exists(f"{self.temp_dir}/hmm_predictions.npy")
-        ):
-            hmm_predictions = np.load(f"{self.temp_dir}/hmm_predictions.npy")
-            return hmm_predictions
-
         prefilter_probs = (
             sequence_predictions.detach().cpu().numpy()
             if torch.is_tensor(sequence_predictions)
@@ -724,6 +769,16 @@ class PredictionAnnotator:
                 "HMM filtered prediction expects probabilities with shape "
                 f"(num_chunks, chunk_length, {GENE_LABEL_COUNT}), got {prefilter_probs.shape}."
             )
+        hmm_cache = None
+        if save and self.temp_dir:
+            emission_key = hashlib.sha256(np.ascontiguousarray(prefilter_probs).view(np.uint8)).hexdigest()[:24]
+            input_key = self._cache_identity(inp_chunks, True, False)
+            hmm_cache = os.path.join(self.temp_dir, f'hmm_predictions_{input_key}_{emission_key}.npy')
+            if os.path.exists(hmm_cache):
+                cached = np.load(hmm_cache)
+                if cached.shape != inp_chunks.shape[:2]:
+                    raise ValueError('Cached gene HMM output shape does not match these input windows.')
+                return cached
 
         batch_i = []
         hmm_predictions = np.zeros(
@@ -754,7 +809,7 @@ class PredictionAnnotator:
                 self._release_cuda_cache()
 
         if save and self.temp_dir:
-            np.save(f"{self.temp_dir}/hmm_predictions.npy", hmm_predictions)
+            np.save(hmm_cache, hmm_predictions)
         return hmm_predictions
 
     def _decode_vit_batch(self, inp_chunks, sequence_predictions, batch_i):
@@ -867,7 +922,9 @@ class PredictionAnnotator:
         numba_threads = numba.get_num_threads()
         span = max(1, self.hmm_decode_batch or batch_size)
         forward_batch = batch_size
-        gene_parts, repeat_parts = [], []
+        gene_parts, repeat_parts, coding_parts = [], [], []
+        from .coding_prob_export import export_enabled, CodingProbExporterV3
+        export_coding = export_enabled()
 
         def decode(chunks, probabilities):
             with torch.inference_mode():
@@ -889,6 +946,8 @@ class PredictionAnnotator:
                     probabilities = raw["gene"]
                 else:
                     probabilities = raw
+                if export_coding:
+                    coding_parts.append(CodingProbExporterV3.coding(probabilities))
                 if pending is not None:
                     gene_parts.append(pending.result())
                 pending = pool.submit(decode, chunks, probabilities)
@@ -897,6 +956,8 @@ class PredictionAnnotator:
                 gene_parts.append(pending.result())
         self.sequence_predictions = None
         outputs = {"gene": np.concatenate(gene_parts, axis=0)}
+        if export_coding:
+            outputs['coding'] = np.concatenate(coding_parts, axis=0)
         if output_repeat:
             outputs["repeat"] = np.concatenate(repeat_parts, axis=0)
         logging.info("Pipelined model + HMM took %.3f seconds", time.perf_counter() - start_time)
@@ -916,6 +977,22 @@ class PredictionAnnotator:
             return {}
         if not batch_size:
             batch_size = self.adapted_batch_size
+        if output_gene and getattr(self, "dual_gene_decoder", False):
+            if encoding_layer_oracle is not None:
+                raise ValueError("Dual decoding requires both model outputs.")
+            raw_heads = self.sequence_prediction(
+                inp_chunks, save=False, batch_size=batch_size, output_gene=True,
+                output_repeat=output_repeat, both_gene_tracks=True,
+            )
+            from .coding_prob_export import export_enabled, CodingProbExporterV3
+            count = len(getattr(self, 'gene_tracks', ['anno1', 'anno2']))
+            keys = [track_module_name('gene', i) for i in range(count)]
+            probabilities = [raw_heads.pop(label) for label in keys]
+            for index, probs in enumerate(probabilities):
+                if export_enabled():
+                    raw_heads[track_module_name('coding', index)] = CodingProbExporterV3.coding(probs)
+            raw_heads.update(zip(keys, self._decode_dual_gene_outputs(inp_chunks, probabilities, batch_size)))
+            return raw_heads
 
         if len(inp_chunks) and self._use_hmm_pipeline(encoding_layer_oracle, output_gene):
             return self._pipelined_prediction_outputs(inp_chunks, batch_size, output_repeat)
@@ -943,6 +1020,9 @@ class PredictionAnnotator:
 
         if output_gene:
             gene_predictions = raw_heads["gene"]
+            from .coding_prob_export import export_enabled, CodingProbExporterV3
+            if export_enabled():
+                outputs['coding'] = CodingProbExporterV3.coding(gene_predictions)
             self.sequence_predictions = gene_predictions
             if not self.hmm:
                 if torch.is_tensor(gene_predictions):
@@ -965,6 +1045,42 @@ class PredictionAnnotator:
 
 
         return outputs
+    def _decode_dual_gene_outputs(self, chunks, probabilities, batch_size):
+        if not self.hmm:
+            return tuple(p.argmax(dim=-1).cpu().numpy() for p in probabilities)
+
+        def decode(predictor, probs, index=0):
+            from contextlib import nullcontext
+            streams = getattr(self, '_pipeline_hmm_streams', None)
+            context = torch.cuda.stream(streams[index]) if streams else nullcontext()
+            with torch.inference_mode(), context:
+                return predictor.hmm_predictions_filtered(chunks, probs, save=False, batch_size=batch_size)
+
+        if len(probabilities) == 2 and self._use_hmm_pipeline(None, True):
+            import copy
+            import numba
+
+            threads = numba.get_num_threads()
+            # Numba's workqueue backend cannot enter parallel kernels from two threads.
+            if threads > 1 and numba.threading_layer() in {"omp", "tbb"}:
+                if not hasattr(self, "_secondary_hmm"):
+                    self._secondary_hmm = self._build_gene_hmm()
+                    logging.info("Parallel gene HMMs enabled (%s, %d threads per track).",
+                                 numba.threading_layer(), threads // 2)
+                secondary = copy.copy(self)
+                secondary.gene_pred_hmm_layer = self._secondary_hmm
+                # Keep the combined CPU thread budget the same as the serial decoder.
+                try:
+                    with ThreadPoolExecutor(max_workers=2, initializer=numba.set_num_threads,
+                                            initargs=(threads // 2,)) as pool:
+                        jobs = [pool.submit(decode, predictor, probs, index)
+                                for index, (predictor, probs) in enumerate(zip((self, secondary), probabilities))]
+                        return tuple(job.result() for job in jobs)
+                except torch.cuda.OutOfMemoryError:
+                    logging.warning("Parallel gene HMMs ran out of GPU memory; retrying serially.")
+                    self._release_cuda_cache(force=True)
+        return tuple(decode(self, probs, index) for index, probs in enumerate(probabilities))
+
     def predict_vit(self, x, gene_outputs):
         """Perform prediction using Viterbi decoding on gene label probabilities.
 
@@ -1003,9 +1119,7 @@ class PredictionAnnotator:
             return gene_probabilities.argmax(dim=-1)
 
         # Candidate genic region filtering (controlled by ORIONGENO_GENIC_REGION_FILTER)
-        # Default OFF after validation showed it slows down gene-dense sequences.
-        # Benefits expected on sparse genomes (>60% intergenic) with long scaffolds (>10Mb).
-        # Set ORIONGENO_GENIC_REGION_FILTER=1 to force enable, or =auto for heuristic.
+        # Disabled by default; use 1 to enable or auto for the size/coverage heuristic.
         filter_mode = os.environ.get("ORIONGENO_GENIC_REGION_FILTER", "0").lower()
 
         if filter_mode == "auto":
@@ -1110,9 +1224,14 @@ class PredictionAnnotator:
                 result[index] = prediction[:len(windows[index])]
         return result
 
-    def repair_utr_region(self, sequence, original, protected, offset, probabilities=None):
+    def repair_utr_region(self, sequence, original, protected, offset, probabilities=None, gene_track="anno1"):
         from .data_processing.utr_repair import joint_decode
-        return joint_decode(self, sequence, original, protected, offset, probabilities)
+        previous = getattr(self, "gene_track", "anno1")
+        self.gene_track = gene_track
+        try:
+            return joint_decode(self, sequence, original, protected, offset, probabilities)
+        finally:
+            self.gene_track = previous
 
     def create_gene_annotation(
         self,
@@ -1143,7 +1262,7 @@ class PredictionAnnotator:
 
         # Row lists also support compact tails with unequal window lengths.
         y_label = [np.asarray(row) for row in y_label]
-        f_chunks = list(f_chunks)
+        f_chunks = f_chunks if getattr(f_chunks, '_lazy_windows', False) else list(f_chunks)
         if correct_y_label is not None:
             correct_y_label = [np.asarray(row) for row in correct_y_label]
         # Convert minus-strand batches back to genomic coordinate order.

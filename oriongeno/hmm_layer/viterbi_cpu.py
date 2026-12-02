@@ -113,6 +113,77 @@ def _viterbi_batch(emit, log_A, init, out):
         _viterbi_one(emit[b], log_A, init, out[b])
 
 
+
+_TRANSITIONS = {}
+
+
+@njit(cache=True, fastmath=False)
+def _one(emit, init, floor, sources, scores, counts, out):
+    length, states = emit.shape
+    dp = np.empty(states, dtype=np.float32)
+    nxt = np.empty(states, dtype=np.float32)
+    back = np.empty((length, states), dtype=np.uint8)
+    for state in range(states):
+        dp[state] = _safe_log_scalar(init[state]) + _safe_log_scalar(emit[0, state])
+        back[0, state] = 0
+    for position in range(1, length):
+        # Round every floor candidate as float32 before comparing: distinct DP
+        # values can tie after adding -1000, and the lowest source must win.
+        floor_from = 0
+        floor_best = dp[0] + floor
+        for source in range(1, states):
+            candidate = dp[source] + floor
+            if candidate > floor_best:
+                floor_best, floor_from = candidate, source
+        for target in range(states):
+            best, best_from = floor_best, floor_from
+            for edge in range(counts[target]):
+                source = sources[target, edge]
+                candidate = dp[source] + scores[target, edge]
+                if candidate > best or (candidate == best and source < best_from):
+                    best, best_from = candidate, source
+            nxt[target] = best + _safe_log_scalar(emit[position, target])
+            back[position, target] = best_from
+        offset = np.max(nxt)
+        for state in range(states):
+            dp[state] = nxt[state] - offset
+    state = 0
+    for candidate in range(1, states):
+        if dp[candidate] > dp[state]:
+            state = candidate
+    out[length - 1] = state
+    for position in range(length - 1, 0, -1):
+        state = back[position, state]
+        out[position - 1] = state
+
+
+@njit(cache=True, parallel=True, fastmath=False, nogil=True)
+def _batch(emit, init, floor, sources, scores, counts, out):
+    for batch in prange(len(emit)):
+        _one(emit[batch], init, floor, sources, scores, counts, out[batch])
+
+
+def decode_numpy(emit, transition, init):
+    batch, length, states = emit.shape
+    out = np.empty((batch, length), dtype=np.int32)
+    if states > 255 or not (np.isfinite(transition).all() and np.isfinite(emit).all() and np.isfinite(init).all()):
+        _viterbi_batch(emit, transition, init, out)
+        return out
+    key = transition.tobytes()
+    if key not in _TRANSITIONS:
+        floor = np.min(transition)
+        counts = np.sum(transition != floor, axis=0).astype(np.int32)
+        sources = np.zeros((states, max(1, int(counts.max()))), dtype=np.int32)
+        scores = np.zeros(sources.shape, dtype=np.float32)
+        for target in range(states):
+            indices = np.flatnonzero(transition[:, target] != floor)
+            sources[target, :len(indices)] = indices
+            scores[target, :len(indices)] = transition[indices, target]
+        _TRANSITIONS[key] = floor, sources, scores, counts
+    _batch(emit, init, *_TRANSITIONS[key], out)
+    return out
+
+
 def viterbi_decode_cpu(emission_probs, log_A_dense, init_dist):
     """Full-sequence CPU Viterbi for the single-model gene HMM.
 
@@ -140,7 +211,6 @@ def viterbi_decode_cpu(emission_probs, log_A_dense, init_dist):
     assert log_A.shape == (q, q), f"log_A shape {log_A.shape} != ({q}, {q})."
     assert init.shape[0] == q, f"init shape {init.shape} != ({q},)."
 
-    out = np.empty((B, L), dtype=np.int32)
-    _viterbi_batch(emit, log_A, init, out)
+    out = decode_numpy(emit, log_A, init)
 
     return torch.from_numpy(out).to(device).unsqueeze(0)

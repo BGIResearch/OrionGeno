@@ -21,7 +21,7 @@ def test_prediction_help_without_loading_gpu_backend(command):
 
 def test_version(capsys):
     cli.main(["--version"])
-    assert capsys.readouterr().out.strip() == "1.0.2"
+    assert capsys.readouterr().out.strip() == "1.1.2"
 
 
 @pytest.mark.parametrize("command", ["evidence", "external-evidence", "evidence-merge"])
@@ -47,10 +47,10 @@ def test_multi_uses_window_scheduler(monkeypatch):
 
 
 def test_existing_multi_node_flags_keep_distributed_dispatch(monkeypatch):
-    from oriongeno import distributed_predict
+    from oriongeno import multi_predict
 
     calls = []
-    monkeypatch.setattr(distributed_predict, "run_multi_prediction", lambda args: calls.append(args))
+    monkeypatch.setattr(multi_predict, "run_multi_prediction", lambda args: calls.append(args))
     cli.main([
         "multi", "--genome", "input.fa", "--checkpoint", "weights", "--output", "out.gtf",
         "--num-nodes", "2", "--node-rank", "1",

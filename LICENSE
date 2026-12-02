@@ -22,6 +22,11 @@ This software, its source code, and associated model weights (collectively, the 
 4. NO WARRANTY
    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY.
 
+5. BIOCONDA DISTRIBUTION OF THE ORIONGENO 1.1.2 PREDICTION CODE
+   BGI-Research authorizes Bioconda and its contributors to copy, build, test and distribute BGI-Research's OrionGeno 1.1.2 prediction code, accompanying documentation and package metadata through the Bioconda channel and in the corresponding container image produced by Bioconda's BioContainers workflow.
+   This authorization extends to the build services, package hosts, container registries and mirrors used for those distributions, including commercially operated services, solely as needed to build, host and deliver those artifacts. Each distributed copy must retain the BGI-Research copyright notice and include this License in full.
+   Model weights, checkpoints, trained filter parameters and datasets are outside this distribution authorization. Recipients' use of the Software remains subject to Sections 1 through 4, including the requirement for prior explicit written authorization from BGI-Research for commercial use.
+
 ==============================================================================
 中文概要说明 (Chinese Summary - For Reference Only)
 ==============================================================================
@@ -29,6 +34,9 @@ This software, its source code, and associated model weights (collectively, the 
 1. 学术与非商业用途：允许自由用于非商业性的学术研究和教学。
 2. 严禁商业用途：未经官方书面授权，严禁任何形式的商业化行为（包括但不限于：销售本软件、集成到商业平台、在企业内部商业研发中使用、或利用本软件提供付费的云服务/算力服务）。
 3. 衍生开源限制：允许非商业修改，但修改后的代码必须以同样的形式和本协议开源，并保留作者署名。
+
+关于英文第 5 条，BGI-Research 允许 Bioconda 及其贡献者复制、构建、测试 OrionGeno 1.1.2 预测代码，并通过 Bioconda 频道及其 BioContainers 流程生成的对应镜像分发预测代码、随附文档和包元数据。构建服务、托管平台、容器仓库和镜像站（包括商业运营者）可在完成上述分发所需的范围内提供服务。每份分发副本须保留 BGI-Research 版权声明并附上完整许可证。
+此项分发授权不涵盖模型权重、检查点、训练得到的过滤器参数或数据集。用户使用软件仍须遵守英文第 1 至 4 条，商业使用仍须事先取得 BGI-Research 明确的书面授权。
 
 ------------------------------------------------------------------------------
 For commercial licensing inquiries or formal cooperation, please contact:
